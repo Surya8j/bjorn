@@ -1,0 +1,12 @@
+{
+  "name": "bjorn",
+  "description": "Linux endpoint security tool that blocks restricted websites, flags personal email logins, and logs screenshots or file uploads on sensitive pages.",
+  "uuid": "bjorn@security.local",
+  "url": "",
+  "shell-version": [
+    "42",
+    "43",
+    "44"
+  ],
+  "version": 1
+}

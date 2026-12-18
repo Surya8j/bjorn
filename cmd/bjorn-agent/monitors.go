@@ -1,0 +1,477 @@
+package main
+
+import (
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+)
+
+var ScreenshotTools = []string{
+	"flameshot", "spectacle", "gnome-screenshot",
+	"xfce4-screenshooter", "mate-screenshot",
+	"ksnip", "shutter", "peek", "kazam", "obs",
+	"simplescreenrecorder", "scrot", "maim", "wf-recorder", "kooha", "grim", "slurp",
+	"grimshot", "import", "xwd", "ffmpeg", "gst-launch-1.0",
+}
+
+var UploadCapableProcs = []string{
+	"chrome", "chromium", "brave", "msedge", "vivaldi",
+	"firefox", "librewolf", "zen",
+	"slack", "discord", "telegram-desktop", "whatsapp", "signal-desktop",
+	"thunderbird", "postman", "insomnia", "zoom", "teams",
+}
+
+var (
+	xbelBookmarkRe = regexp.MustCompile(`(?s)<bookmark\s+href="file://([^"]+)"[^>]*>(.*?)</bookmark>`)
+	xbelAppRe      = regexp.MustCompile(`<bookmark:application\s+name="([^"]+)"[^>]*modified="([^"]+)"`)
+)
+
+type SystemMonitor struct {
+	engine         *Engine
+	homeDir        string
+	xbelPath       string
+	lastXbelMtime  int64
+	lastXbelSize   int64
+	knownXbelKeys  map[string]bool
+	knownUploadFds map[string]bool
+	knownPrintPids map[int]bool
+	knownToolPids  map[int]bool
+	knownFiles     map[string]bool
+	watchDirs      []string
+}
+
+func NewSystemMonitor(engine *Engine) *SystemMonitor {
+	home, _ := os.UserHomeDir()
+	dirSet := map[string]bool{
+		filepath.Join(home, "Pictures"):                true,
+		filepath.Join(home, "Pictures", "Screenshots"): true,
+		filepath.Join(home, "Pictures", "Screencasts"): true,
+		filepath.Join(home, "Videos"):                  true,
+		filepath.Join(home, "Videos", "Screencasts"):   true,
+		filepath.Join(home, "Desktop"):                 true,
+		filepath.Join(home, "Downloads"):               true,
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(home, ".config", "user-dirs.dirs")); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "XDG_PICTURES_DIR=") || strings.HasPrefix(line, "XDG_VIDEOS_DIR=") || strings.HasPrefix(line, "XDG_DOWNLOAD_DIR=") {
+				parts := strings.SplitN(line, "=", 2)
+				if len(parts) == 2 {
+					val := strings.Trim(parts[1], `"`)
+					val = strings.ReplaceAll(val, "$HOME", home)
+					if val != "" {
+						dirSet[val] = true
+						dirSet[filepath.Join(val, "Screenshots")] = true
+						dirSet[filepath.Join(val, "Screencasts")] = true
+					}
+				}
+			}
+		}
+	}
+
+	if raw, err := os.ReadFile(filepath.Join(home, ".config", "flameshot", "flameshot.ini")); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "savePath=") {
+				val := strings.TrimSpace(strings.TrimPrefix(line, "savePath="))
+				if val != "" {
+					dirSet[val] = true
+				}
+			}
+		}
+	}
+
+	dirs := make([]string, 0, len(dirSet))
+	for d := range dirSet {
+		dirs = append(dirs, d)
+	}
+	sm := &SystemMonitor{
+		engine:         engine,
+		homeDir:        home,
+		xbelPath:       filepath.Join(home, ".local", "share", "recently-used.xbel"),
+		knownXbelKeys:  make(map[string]bool),
+		knownUploadFds: make(map[string]bool),
+		knownPrintPids: make(map[int]bool),
+		knownToolPids:  make(map[int]bool),
+		knownFiles:     make(map[string]bool),
+		watchDirs:      dirs,
+	}
+	sm.seedFiles()
+	sm.scanProc(nil, true)
+	sm.scanXbelUploads(nil, true)
+	return sm
+}
+
+func (sm *SystemMonitor) seedFiles() {
+	for _, d := range sm.watchDirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if !ent.IsDir() {
+				sm.knownFiles[filepath.Join(d, ent.Name())] = true
+			}
+		}
+	}
+}
+
+func (sm *SystemMonitor) PollProcAndFiles(onWarn func()) {
+	sm.scanProc(onWarn, false)
+	sm.scanFiles(onWarn)
+	sm.scanXbelUploads(onWarn, false)
+}
+
+func (sm *SystemMonitor) scanXbelUploads(onWarn func(), seedOnly bool) {
+	st, err := os.Stat(sm.xbelPath)
+	if err != nil {
+		return
+	}
+	mtime := st.ModTime().UnixNano()
+	size := st.Size()
+	if !seedOnly && mtime == sm.lastXbelMtime && size == sm.lastXbelSize {
+		return
+	}
+	sm.lastXbelMtime = mtime
+	sm.lastXbelSize = size
+
+	f, err := os.Open(sm.xbelPath)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+
+	// Read tail (up to 128 KB) where recent bookmarks live
+	readSize := size
+	var offset int64
+	if readSize > 128*1024 {
+		offset = size - 128*1024
+		readSize = 128 * 1024
+	}
+	buf := make([]byte, readSize)
+	n, err := f.ReadAt(buf, offset)
+	if err != nil && n == 0 {
+		return
+	}
+	content := string(buf[:n])
+
+	matches := xbelBookmarkRe.FindAllStringSubmatch(content, -1)
+	for _, m := range matches {
+		rawURIPath := m[1]
+		body := m[2]
+		decodedPath, err := url.PathUnescape(rawURIPath)
+		if err != nil || decodedPath == "" {
+			decodedPath = rawURIPath
+		}
+		appMatches := xbelAppRe.FindAllStringSubmatch(body, -1)
+		for _, am := range appMatches {
+			appName := am[1]
+			modStr := am[2]
+			key := decodedPath + "|" + appName + "|" + modStr
+			if sm.knownXbelKeys[key] {
+				continue
+			}
+			sm.knownXbelKeys[key] = true
+			if seedOnly {
+				continue
+			}
+			if sm.engine.OnFileUploadDetected("file_picker", decodedPath, appName, nil) && onWarn != nil {
+				onWarn()
+			}
+		}
+	}
+}
+
+func matchScreenshotExecutable(rawCmd []byte) string {
+	parts := strings.Split(string(rawCmd), "\x00")
+	var args []string
+	for _, p := range parts {
+		if p != "" {
+			args = append(args, p)
+		}
+	}
+	if len(args) == 0 {
+		return ""
+	}
+	exe := strings.ToLower(filepath.Base(args[0]))
+	if (exe == "python" || exe == "python3" || exe == "sh" || exe == "bash") && len(args) > 1 {
+		exe = strings.ToLower(filepath.Base(args[1]))
+	}
+	for _, tool := range ScreenshotTools {
+		if exe == tool {
+			if tool == "flameshot" && len(args) == 1 {
+				return ""
+			}
+			if tool == "ffmpeg" {
+				joined := strings.ToLower(strings.Join(args, " "))
+				if !strings.Contains(joined, "x11grab") && !strings.Contains(joined, "pipewire") && !strings.Contains(joined, "kmsgrab") {
+					return ""
+				}
+			}
+			if tool == "gst-launch-1.0" {
+				joined := strings.ToLower(strings.Join(args, " "))
+				if !strings.Contains(joined, "ximagesrc") && !strings.Contains(joined, "pipewiresrc") {
+					return ""
+				}
+			}
+			return tool
+		}
+	}
+	return ""
+}
+
+func matchUploadCapableExecutable(rawCmd []byte) string {
+	parts := strings.Split(string(rawCmd), "\x00")
+	if len(parts) == 0 || parts[0] == "" {
+		return ""
+	}
+	// Skip headless browser automation processes
+	fullLower := strings.ToLower(string(rawCmd))
+	if strings.Contains(fullLower, "--headless") || strings.Contains(fullLower, "chrome-headless-shell") {
+		return ""
+	}
+	exe := strings.ToLower(filepath.Base(parts[0]))
+	for _, u := range UploadCapableProcs {
+		if strings.Contains(exe, u) {
+			return u
+		}
+	}
+	return ""
+}
+
+func matchCLIUploadCommand(rawCmd []byte) (string, string) {
+	parts := strings.Split(string(rawCmd), "\x00")
+	var args []string
+	for _, p := range parts {
+		if p != "" {
+			args = append(args, p)
+		}
+	}
+	if len(args) < 2 {
+		return "", ""
+	}
+	exe := strings.ToLower(filepath.Base(args[0]))
+	switch exe {
+	case "curl":
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if (a == "-T" || a == "--upload-file") && i+1 < len(args) {
+				return "curl", args[i+1]
+			}
+			if (a == "-F" || a == "--form" || a == "--data-binary") && i+1 < len(args) && strings.Contains(args[i+1], "@") {
+				idx := strings.Index(args[i+1], "@")
+				return "curl", args[i+1][idx+1:]
+			}
+			if strings.HasPrefix(a, "-F") && strings.Contains(a, "@") {
+				idx := strings.Index(a, "@")
+				return "curl", a[idx+1:]
+			}
+		}
+	case "wormhole", "magic-wormhole", "croc", "ffsend":
+		for i := 1; i < len(args); i++ {
+			if args[i] == "send" && i+1 < len(args) {
+				return exe, args[i+1]
+			}
+		}
+	case "rclone":
+		for i := 1; i < len(args); i++ {
+			if (args[i] == "copy" || args[i] == "sync" || args[i] == "move") && i+1 < len(args) {
+				return "rclone", args[i+1]
+			}
+		}
+	}
+	return "", ""
+}
+
+func isRdOnlyFd(pidStr, fdName string) bool {
+	raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "fdinfo", fdName))
+	if err != nil {
+		return false
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if strings.HasPrefix(line, "flags:") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				val, err := strconv.ParseUint(fields[1], 8, 64)
+				if err == nil {
+					// Lowest 2 bits: 0 = O_RDONLY, 1 = O_WRONLY, 2 = O_RDWR
+					return (val & 0x3) == 0
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (sm *SystemMonitor) isUserUploadableFile(target string) bool {
+	if !strings.HasPrefix(target, sm.homeDir+"/") {
+		return false
+	}
+	if strings.HasSuffix(target, ".crdownload") || strings.HasSuffix(target, ".part") || strings.HasSuffix(target, ".tmp") {
+		return false
+	}
+	userDirs := []string{
+		filepath.Join(sm.homeDir, "Downloads") + "/",
+		filepath.Join(sm.homeDir, "Documents") + "/",
+		filepath.Join(sm.homeDir, "Desktop") + "/",
+		filepath.Join(sm.homeDir, "Pictures") + "/",
+		filepath.Join(sm.homeDir, "Videos") + "/",
+	}
+	for _, d := range userDirs {
+		if strings.HasPrefix(target, d) {
+			if st, err := os.Stat(target); err == nil && !st.IsDir() {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (sm *SystemMonitor) scanProc(onWarn func(), seedOnly bool) {
+	entries, err := os.ReadDir("/proc")
+	if err != nil {
+		return
+	}
+	alive := make(map[int]bool)
+	activeUploadFds := make(map[string]bool)
+
+	for _, ent := range entries {
+		if !ent.IsDir() {
+			continue
+		}
+		pid, err := strconv.Atoi(ent.Name())
+		if err != nil {
+			continue
+		}
+		alive[pid] = true
+
+		rawCmd, err := os.ReadFile(filepath.Join("/proc", ent.Name(), "cmdline"))
+		if err != nil || len(rawCmd) == 0 {
+			continue
+		}
+		cmd := strings.ToLower(strings.ReplaceAll(string(rawCmd), "\x00", " "))
+
+		if !sm.knownPrintPids[pid] && (strings.Contains(cmd, "--type=print") || strings.Contains(cmd, "print-preview") || strings.Contains(cmd, "cups-pdf")) {
+			sm.knownPrintPids[pid] = true
+			if !seedOnly && sm.engine.OnScreenshotDetected("print_monitor", "browser-print", nil) && onWarn != nil {
+				onWarn()
+			}
+		}
+
+		if tool := matchScreenshotExecutable(rawCmd); tool != "" && !sm.knownToolPids[pid] {
+			sm.knownToolPids[pid] = true
+			if !seedOnly && sm.engine.OnScreenshotDetected("process_monitor", tool, nil) && onWarn != nil {
+				onWarn()
+			}
+		}
+
+		if cliTool, cliFile := matchCLIUploadCommand(rawCmd); cliTool != "" && !sm.knownToolPids[pid] {
+			sm.knownToolPids[pid] = true
+			if !seedOnly && sm.engine.OnFileUploadDetected("cli_upload", cliFile, cliTool, nil) && onWarn != nil {
+				onWarn()
+			}
+		}
+
+		// Check open read-only user file descriptors for browser/app uploads (e.g. Drag-and-Drop)
+		if uploadApp := matchUploadCapableExecutable(rawCmd); uploadApp != "" {
+			fdDir := filepath.Join("/proc", ent.Name(), "fd")
+			if fds, err := os.ReadDir(fdDir); err == nil {
+				for _, fd := range fds {
+					target, err := os.Readlink(filepath.Join(fdDir, fd.Name()))
+					if err != nil || !sm.isUserUploadableFile(target) {
+						continue
+					}
+					if !isRdOnlyFd(ent.Name(), fd.Name()) {
+						continue
+					}
+					fdKey := uploadApp + ":" + target
+					activeUploadFds[fdKey] = true
+					if !sm.knownUploadFds[fdKey] {
+						sm.knownUploadFds[fdKey] = true
+						if !seedOnly && sm.engine.OnFileUploadDetected("file_read_fd", target, uploadApp, nil) && onWarn != nil {
+							onWarn()
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for pid := range sm.knownPrintPids {
+		if !alive[pid] {
+			delete(sm.knownPrintPids, pid)
+		}
+	}
+	for pid := range sm.knownToolPids {
+		if !alive[pid] {
+			delete(sm.knownToolPids, pid)
+		}
+	}
+	for k := range sm.knownUploadFds {
+		if !activeUploadFds[k] {
+			delete(sm.knownUploadFds, k)
+		}
+	}
+}
+
+func (sm *SystemMonitor) scanFiles(onWarn func()) {
+	now := time.Now()
+	for _, d := range sm.watchDirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() {
+				continue
+			}
+			fpath := filepath.Join(d, ent.Name())
+			if sm.knownFiles[fpath] {
+				continue
+			}
+			sm.knownFiles[fpath] = true
+			info, err := ent.Info()
+			if err != nil || now.Sub(info.ModTime()) > 10*time.Second {
+				continue
+			}
+			lower := strings.ToLower(ent.Name())
+			isDownloadsDir := strings.HasSuffix(d, "Downloads")
+			if isDownloadsDir {
+				// In ~/Downloads, only trigger on explicit screenshot/screencast filenames (e.g. Chrome/Firefox DevTools screenshot)
+				if strings.Contains(lower, "screenshot") {
+					if sm.engine.OnScreenshotDetected("file_monitor", "devtools-screenshot", nil) && onWarn != nil {
+						onWarn()
+					}
+				} else if strings.Contains(lower, "screencast") {
+					if sm.engine.OnScreenshotDetected("file_monitor", "screencast-file", nil) && onWarn != nil {
+						onWarn()
+					}
+				}
+				continue
+			}
+			if strings.Contains(lower, "screenshot") || hasAnyExt(lower, ".png", ".jpg", ".jpeg", ".bmp", ".webp") {
+				if sm.engine.OnScreenshotDetected("file_monitor", "screenshot-file", nil) && onWarn != nil {
+					onWarn()
+				}
+			} else if strings.Contains(lower, "screencast") || hasAnyExt(lower, ".webm", ".mp4", ".mkv", ".gif") {
+				if sm.engine.OnScreenshotDetected("file_monitor", "screencast-file", nil) && onWarn != nil {
+					onWarn()
+				}
+			}
+		}
+	}
+}
+
+func hasAnyExt(name string, exts ...string) bool {
+	for _, e := range exts {
+		if strings.HasSuffix(name, e) {
+			return true
+		}
+	}
+	return false
+}

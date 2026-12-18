@@ -1,0 +1,96 @@
+<!--
+  SIEM Rules — bjorn
+  Place in your Wazuh / OSSEC rules directory
+-->
+
+<group name="bjorn,">
+
+  <!-- Screenshot / Print / Clipboard capture on sensitive site -->
+  <rule id="100800" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="event_type">screenshot_on_sensitive_site</field>
+    <description>Screenshot/capture detected while sensitive site was open — user: $(user), host: $(hostname), tool: $(detection_tool)</description>
+    <group>data_protection,insider_threat,</group>
+    <mitre>
+      <id>T1113</id>
+    </mitre>
+  </rule>
+
+  <!-- Repeated screenshots -->
+  <rule id="100801" level="12" frequency="3" timeframe="300">
+    <if_matched_sid>100800</if_matched_sid>
+    <same_field>user</same_field>
+    <description>Repeated screenshot activity on sensitive sites — user: $(user), host: $(hostname)</description>
+    <group>data_protection,insider_threat,</group>
+    <mitre>
+      <id>T1113</id>
+      <id>T1041</id>
+    </mitre>
+  </rule>
+
+  <!-- Screen recording / print / clipboard exfiltration -->
+  <rule id="100802" level="12">
+    <if_sid>100800</if_sid>
+    <field name="detection_tool">obs|kazam|simplescreenrecorder|peek|kooha|wf-recorder|screencast-file|gnome-shell-screencast|browser-print|browser-dialog|clipboard-image</field>
+    <description>Screen recording, print, or clipboard capture on sensitive site — user: $(user), tool: $(detection_tool)</description>
+    <group>data_protection,insider_threat,</group>
+    <mitre>
+      <id>T1113</id>
+    </mitre>
+  </rule>
+
+  <!-- Personal email or unauthorized cloud account detected -->
+  <rule id="100810" level="8">
+    <decoded_as>json</decoded_as>
+    <field name="event_type">personal_email_detected</field>
+    <description>Personal email or unauthorized cloud account detected — user: $(user), host: $(hostname), match: $(matched_pattern), url: $(url)</description>
+    <group>policy_violation,</group>
+  </rule>
+
+  <!-- Repeated personal email usage -->
+  <rule id="100811" level="10" frequency="5" timeframe="3600">
+    <if_matched_sid>100810</if_matched_sid>
+    <same_field>user</same_field>
+    <description>Repeated personal email usage on endpoint — user: $(user), host: $(hostname)</description>
+    <group>policy_violation,</group>
+  </rule>
+
+  <!-- Blocked site visit -->
+  <rule id="100820" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="event_type">blocked_site_visit</field>
+    <description>Blocked site visit detected — user: $(user), host: $(hostname), match: $(matched_pattern), url: $(url)</description>
+    <group>policy_violation,</group>
+  </rule>
+
+  <!-- Repeated blocked site visits -->
+  <rule id="100821" level="12" frequency="3" timeframe="600">
+    <if_matched_sid>100820</if_matched_sid>
+    <same_field>user</same_field>
+    <description>Repeated blocked site visits — user: $(user), host: $(hostname)</description>
+    <group>policy_violation,</group>
+  </rule>
+
+  <!-- File upload to non-whitelisted site or desktop app -->
+  <rule id="100830" level="10">
+    <decoded_as>json</decoded_as>
+    <field name="event_type">file_upload_detected</field>
+    <description>File upload detected outside whitelist — user: $(user), file: $(file_name) ($(file_size_human)), url: $(url), app: $(app)</description>
+    <group>data_protection,insider_threat,exfiltration,</group>
+    <mitre>
+      <id>T1567</id>
+    </mitre>
+  </rule>
+
+  <!-- Repeated file uploads -->
+  <rule id="100831" level="12" frequency="3" timeframe="600">
+    <if_matched_sid>100830</if_matched_sid>
+    <same_field>user</same_field>
+    <description>Multiple non-whitelisted file uploads detected — user: $(user), host: $(hostname)</description>
+    <group>data_protection,insider_threat,exfiltration,</group>
+    <mitre>
+      <id>T1567</id>
+    </mitre>
+  </rule>
+
+</group>
