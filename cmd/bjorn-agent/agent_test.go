@@ -122,6 +122,36 @@ func TestIncognitoTabNameBlockingAndFFmpeg(t *testing.T) {
 	if cliTool != "curl" || cliFile != "/tmp/secret.xlsx" {
 		t.Fatalf("expected curl /tmp/secret.xlsx, got tool=%q file=%q", cliTool, cliFile)
 	}
+
+	// scp to external server should match
+	scpTool, scpFile := matchCLIUploadCommand([]byte("/usr/bin/scp\x00-P\x002222\x00/tmp/report.pdf\x00user@external.org:/tmp/\x00"), "example-corp.com")
+	if scpTool != "scp" || scpFile != "/tmp/report.pdf" {
+		t.Fatalf("expected scp /tmp/report.pdf, got tool=%q file=%q", scpTool, scpFile)
+	}
+
+	// scp to whitelisted work domain must NOT match
+	if tool, _ := matchCLIUploadCommand([]byte("/usr/bin/scp\x00/tmp/report.pdf\x00user@srv.example-corp.com:/tmp/\x00"), "example-corp.com"); tool != "" {
+		t.Fatalf("expected whitelisted scp not to match, got %q", tool)
+	}
+
+	// local-to-local rsync must NOT match
+	if tool, _ := matchCLIUploadCommand([]byte("/usr/bin/rsync\x00-av\x00/tmp/dirA/\x00/tmp/dirB/\x00")); tool != "" {
+		t.Fatalf("expected local-to-local rsync not to match, got %q", tool)
+	}
+
+	// aws s3 upload should match, aws s3 download must NOT match
+	if tool, f := matchCLIUploadCommand([]byte("/usr/bin/aws\x00s3\x00cp\x00/tmp/data.csv\x00s3://ext-bucket/data.csv\x00")); tool != "aws-s3" || f != "/tmp/data.csv" {
+		t.Fatalf("expected aws-s3 /tmp/data.csv, got tool=%q file=%q", tool, f)
+	}
+	if tool, _ := matchCLIUploadCommand([]byte("/usr/bin/aws\x00s3\x00cp\x00s3://ext-bucket/data.csv\x00/tmp/data.csv\x00")); tool != "" {
+		t.Fatalf("expected aws s3 download not to match, got %q", tool)
+	}
+
+	// XdndSelection text/uri-list parsing for small drag-and-drop files
+	uris := parseURIListToFiles("file:///home/user/small%20file.txt\r\n# comment\r\n")
+	if len(uris) != 1 || uris[0] != "/home/user/small file.txt" {
+		t.Fatalf("unexpected parsed URI list: %v", uris)
+	}
 }
 
 func TestSearchEngineQueriesWhitelisted(t *testing.T) {

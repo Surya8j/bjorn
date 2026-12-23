@@ -95,8 +95,9 @@ cat > /etc/systemd/user/bjorn-watchdog.timer << 'EOF'
 Description=bjorn watchdog timer
 
 [Timer]
-OnBootSec=30s
-OnUnitActiveSec=60s
+OnBootSec=5s
+OnUnitActiveSec=5s
+AccuracySec=1s
 
 [Install]
 WantedBy=timers.target

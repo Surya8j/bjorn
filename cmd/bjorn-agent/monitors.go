@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -244,7 +246,93 @@ func matchUploadCapableExecutable(rawCmd []byte) string {
 	return ""
 }
 
-func matchCLIUploadCommand(rawCmd []byte) (string, string) {
+func parseURIListToFiles(raw string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "file://") {
+			u, err := url.Parse(line)
+			if err == nil && u.Path != "" {
+				p := u.Path
+				if decoded, err := url.PathUnescape(u.Path); err == nil && decoded != "" {
+					p = decoded
+				}
+				if !seen[p] {
+					seen[p] = true
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func readDroppedFileURIs() []string {
+	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
+	defer cancel()
+	if out, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "XdndSelection", "-t", "text/uri-list").Output(); err == nil && len(out) > 0 {
+		if files := parseURIListToFiles(string(out)); len(files) > 0 {
+			return files
+		}
+	}
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 800*time.Millisecond)
+	defer cancel2()
+	pyCmd := `import tkinter as tk
+try:
+    r = tk.Tk()
+    r.withdraw()
+    print(r.tk.call("selection", "get", "-selection", "XdndSelection", "-type", "text/uri-list"))
+except Exception:
+    pass`
+	if out, err := exec.CommandContext(ctx2, "python3", "-c", pyCmd).Output(); err == nil && len(out) > 0 {
+		if files := parseURIListToFiles(string(out)); len(files) > 0 {
+			return files
+		}
+	}
+	return nil
+}
+
+func isWhitelistedTarget(args []string, whitelistDomains []string) bool {
+	joined := strings.ToLower(strings.Join(args, " "))
+	if strings.Contains(joined, "localhost:") || strings.Contains(joined, "127.0.0.1:") || strings.Contains(joined, "@localhost") || strings.Contains(joined, "@127.0.0.1") {
+		return true
+	}
+	for _, wd := range whitelistDomains {
+		wd = strings.ToLower(strings.TrimSpace(wd))
+		if wd != "" && strings.Contains(joined, wd) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractNonFlagArgs(args []string, flagsWithVal map[string]bool) []string {
+	var pos []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			if flagsWithVal[a] && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	return pos
+}
+
+func isRemoteSpec(arg string) bool {
+	if strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "./") || strings.HasPrefix(arg, "../") || strings.HasPrefix(arg, "~/") {
+		return false
+	}
+	return strings.Contains(arg, ":")
+}
+
+func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, string) {
 	parts := strings.Split(string(rawCmd), "\x00")
 	var args []string
 	for _, p := range parts {
@@ -253,6 +341,9 @@ func matchCLIUploadCommand(rawCmd []byte) (string, string) {
 		}
 	}
 	if len(args) < 2 {
+		return "", ""
+	}
+	if isWhitelistedTarget(args[1:], whitelistDomains) {
 		return "", ""
 	}
 	exe := strings.ToLower(filepath.Base(args[0]))
@@ -272,16 +363,105 @@ func matchCLIUploadCommand(rawCmd []byte) (string, string) {
 				return "curl", a[idx+1:]
 			}
 		}
+	case "xh", "http", "https":
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if !strings.HasPrefix(a, "-") && strings.Contains(a, "@") && !strings.Contains(a, "://") {
+				idx := strings.Index(a, "@")
+				if idx+1 < len(a) {
+					return exe, a[idx+1:]
+				}
+			}
+		}
 	case "wormhole", "magic-wormhole", "croc", "ffsend":
 		for i := 1; i < len(args); i++ {
-			if args[i] == "send" && i+1 < len(args) {
+			if (args[i] == "send" || args[i] == "upload") && i+1 < len(args) {
 				return exe, args[i+1]
 			}
 		}
 	case "rclone":
 		for i := 1; i < len(args); i++ {
-			if (args[i] == "copy" || args[i] == "sync" || args[i] == "move") && i+1 < len(args) {
-				return "rclone", args[i+1]
+			if (args[i] == "copy" || args[i] == "sync" || args[i] == "move") && i+2 < len(args) {
+				src := args[i+1]
+				dst := args[i+2]
+				if !isRemoteSpec(src) && isRemoteSpec(dst) {
+					return "rclone", src
+				}
+			}
+		}
+	case "scp":
+		pos := extractNonFlagArgs(args[1:], map[string]bool{
+			"-P": true, "-i": true, "-F": true, "-J": true, "-l": true, "-o": true, "-c": true, "-S": true,
+		})
+		if len(pos) >= 2 {
+			src := pos[0]
+			dst := pos[len(pos)-1]
+			if !isRemoteSpec(src) && isRemoteSpec(dst) {
+				return "scp", src
+			}
+		}
+	case "rsync":
+		pos := extractNonFlagArgs(args[1:], map[string]bool{
+			"-e": true, "--rsh": true, "--exclude": true, "--include": true, "--port": true, "--files-from": true,
+		})
+		if len(pos) >= 2 {
+			src := pos[0]
+			dst := pos[len(pos)-1]
+			if !isRemoteSpec(src) && isRemoteSpec(dst) {
+				return "rsync", src
+			}
+		}
+	case "sftp", "ftp":
+		for i := 1; i < len(args); i++ {
+			if args[i] == "-b" && i+1 < len(args) {
+				return exe, args[i+1]
+			}
+		}
+	case "aws":
+		for i := 1; i < len(args); i++ {
+			if args[i] == "s3" && i+3 < len(args) && (args[i+1] == "cp" || args[i+1] == "sync" || args[i+1] == "mv") {
+				src := args[i+2]
+				dst := args[i+3]
+				if !strings.HasPrefix(src, "s3://") && strings.HasPrefix(dst, "s3://") {
+					return "aws-s3", src
+				}
+			}
+		}
+	case "gsutil":
+		for i := 1; i < len(args); i++ {
+			if (args[i] == "cp" || args[i] == "rsync" || args[i] == "mv") && i+2 < len(args) {
+				src := args[i+1]
+				dst := args[i+2]
+				if !strings.HasPrefix(src, "gs://") && strings.HasPrefix(dst, "gs://") {
+					return "gsutil", src
+				}
+			}
+		}
+	case "az":
+		joined := strings.ToLower(strings.Join(args[1:], " "))
+		if strings.Contains(joined, "storage blob upload") {
+			for i := 1; i < len(args); i++ {
+				if (args[i] == "-f" || args[i] == "--file") && i+1 < len(args) {
+					return "az-storage", args[i+1]
+				}
+			}
+		}
+	case "mega-put":
+		pos := extractNonFlagArgs(args[1:], nil)
+		if len(pos) >= 1 {
+			return "mega-put", pos[0]
+		}
+	case "gdrive":
+		for i := 1; i < len(args); i++ {
+			if args[i] == "upload" && i+1 < len(args) {
+				return "gdrive", args[i+1]
+			}
+		}
+	case "gh":
+		if len(args) >= 4 && args[1] == "gist" && args[2] == "create" {
+			pos := extractNonFlagArgs(args[3:], map[string]bool{"-d": true, "--desc": true, "-f": true, "--filename": true})
+			if len(pos) >= 1 {
+				return "gh-gist", pos[0]
 			}
 		}
 	}
@@ -370,7 +550,8 @@ func (sm *SystemMonitor) scanProc(onWarn func(), seedOnly bool) {
 			}
 		}
 
-		if cliTool, cliFile := matchCLIUploadCommand(rawCmd); cliTool != "" && !sm.knownToolPids[pid] {
+		whitelistDomains := sm.engine.cfgMgr.Get().Uploads.WhitelistDomains
+		if cliTool, cliFile := matchCLIUploadCommand(rawCmd, whitelistDomains...); cliTool != "" && !sm.knownToolPids[pid] {
 			sm.knownToolPids[pid] = true
 			if !seedOnly && sm.engine.OnFileUploadDetected("cli_upload", cliFile, cliTool, nil) && onWarn != nil {
 				onWarn()

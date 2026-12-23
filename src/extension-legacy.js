@@ -39,6 +39,9 @@ class BjornIndicator extends PanelMenu.Button {
         this._monitorsChangedId = null;
         this._isWarning = false;
         this._inFlight = false;
+        this._dndPending = false;
+        this._dndCheckTimerId = null;
+        this._dndDropDelayId = null;
 
         this._box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
         this._icon = new St.Label({
@@ -176,6 +179,71 @@ class BjornIndicator extends PanelMenu.Button {
         return false;
     }
 
+    _getWindowAtPointer(px, py) {
+        const actors = global.get_window_actors();
+        const activeWorkspace = global.workspace_manager.get_active_workspace();
+        for (let i = actors.length - 1; i >= 0; i--) {
+            const mw = actors[i].get_meta_window();
+            if (!mw) continue;
+            if (!mw.is_on_all_workspaces() && mw.get_workspace() !== activeWorkspace) continue;
+            if (mw.minimized) continue;
+            if (mw.get_window_type && mw.get_window_type() !== Meta.WindowType.NORMAL && mw.get_window_type() !== Meta.WindowType.DIALOG) continue;
+            if (mw.get_frame_rect) {
+                try {
+                    const r = mw.get_frame_rect();
+                    if (r && px >= r.x && px <= r.x + r.width && py >= r.y && py <= r.y + r.height) {
+                        return mw;
+                    }
+                } catch (_e) { }
+            }
+        }
+        return global.display.get_focus_window ? global.display.get_focus_window() : null;
+    }
+
+    _scheduleDndReleaseCheck() {
+        if (this._dndCheckTimerId) return;
+        let ticks = 0;
+        this._dndCheckTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+            ticks++;
+            // Stop waiting if drag takes longer than 30 seconds
+            if (!this._dndPending || ticks > 200) {
+                this._dndPending = false;
+                this._dndCheckTimerId = null;
+                return GLib.SOURCE_REMOVE;
+            }
+            // Do nothing while mouse button is still held down
+            if (this._isPointerDragging()) {
+                return GLib.SOURCE_CONTINUE;
+            }
+            // Mouse button was released: identify drop target window and notify agent after 120ms
+            this._dndPending = false;
+            this._dndCheckTimerId = null;
+            try {
+                const [px, py] = global.get_pointer();
+                const targetMw = this._getWindowAtPointer(px, py);
+                const targetWmClass = targetMw ? (targetMw.get_wm_class() || '') : '';
+                if (targetWmClass) {
+                    if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
+                    this._dndDropDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                        this._dndDropDelayId = null;
+                        this._sendToAgent({
+                            type: 'dnd_drop',
+                            source: 'drag_and_drop',
+                            tool: targetWmClass,
+                            windows: this._collectVisibleWindows(),
+                        }, resp => {
+                            if (resp && resp.warn) {
+                                this._showWarning();
+                            }
+                        });
+                        return GLib.SOURCE_REMOVE;
+                    });
+                }
+            } catch (_e) { }
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     _sendWindows() {
         // Never inspect windows or perform IPC while a mouse button is held (e.g. during drag-and-drop)
         if (this._isPointerDragging()) return;
@@ -283,7 +351,13 @@ class BjornIndicator extends PanelMenu.Button {
         try {
             const selection = global.display.get_selection();
             this._selectionSignalId = selection.connect('owner-changed', (_sel, selType, _src) => {
+                if (Meta.SelectionType && selType === Meta.SelectionType.SELECTION_DND) {
+                    this._dndPending = true;
+                    this._scheduleDndReleaseCheck();
+                    return;
+                }
                 if (selType !== Meta.SelectionType.SELECTION_CLIPBOARD) return;
+                if (this._isPointerDragging()) return;
                 try {
                     const mimeTypes = selection.get_mimetypes(selType) || [];
                     if (mimeTypes.some(m => m.startsWith('image/'))) {
@@ -385,6 +459,8 @@ class BjornIndicator extends PanelMenu.Button {
 
     destroy() {
         if (this._pollId) GLib.source_remove(this._pollId);
+        if (this._dndCheckTimerId) GLib.source_remove(this._dndCheckTimerId);
+        if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
         if (this._dismissTimeoutId) GLib.source_remove(this._dismissTimeoutId);
         if (this._windowSignalId) global.display.disconnect(this._windowSignalId);
         if (this._focusWindowSignalId) global.display.disconnect(this._focusWindowSignalId);

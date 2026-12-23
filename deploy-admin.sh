@@ -45,7 +45,7 @@ After=graphical-session.target
 Type=simple
 ExecStart=/usr/local/bin/bjorn-agent
 Restart=always
-RestartSec=2
+RestartSec=1
 
 [Install]
 WantedBy=default.target

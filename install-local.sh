@@ -51,7 +51,7 @@ After=graphical-session.target
 Type=simple
 ExecStart=$BIN_DIR/bjorn-agent
 Restart=always
-RestartSec=2
+RestartSec=1
 
 [Install]
 WantedBy=default.target

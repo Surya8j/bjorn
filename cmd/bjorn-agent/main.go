@@ -351,6 +351,14 @@ func main() {
 					case "upload":
 						warn := engine.OnFileUploadDetected(req.Source, req.FilePath, req.Tool, req.Windows)
 						resp = map[string]bool{"warn": warn}
+					case "dnd_drop":
+						warn := false
+						for _, fp := range readDroppedFileURIs() {
+							if engine.OnFileUploadDetected("drag_and_drop", fp, req.Tool, req.Windows) {
+								warn = true
+							}
+						}
+						resp = map[string]bool{"warn": warn}
 					case "ping":
 						resp = map[string]bool{"ok": true}
 					default:
