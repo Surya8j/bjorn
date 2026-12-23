@@ -352,33 +352,51 @@ func (cm *ConfigManager) Reload(force bool) bool {
 			if raw.Screenshot.Enabled != nil {
 				next.Screenshot.Enabled = *raw.Screenshot.Enabled
 			}
-			next.Screenshot.SensitivePatterns = mergeUnique(next.Screenshot.SensitivePatterns, raw.Screenshot.SensitivePatterns)
-			next.Screenshot.IgnorePatterns = mergeUnique(next.Screenshot.IgnorePatterns, raw.Screenshot.IgnorePatterns)
+			if raw.Screenshot.SensitivePatterns != nil {
+				next.Screenshot.SensitivePatterns = raw.Screenshot.SensitivePatterns
+			}
+			if raw.Screenshot.IgnorePatterns != nil {
+				next.Screenshot.IgnorePatterns = mergeUnique(SearchEngineTitlePatterns, raw.Screenshot.IgnorePatterns)
+			}
 		}
 		if raw.Email != nil {
 			if raw.Email.Enabled != nil {
 				next.Email.Enabled = *raw.Email.Enabled
 			}
-			next.Email.PersonalPatterns = mergeUnique(next.Email.PersonalPatterns, raw.Email.PersonalPatterns)
-			next.Email.WorkPatterns = mergeUnique(next.Email.WorkPatterns, raw.Email.WorkPatterns)
-			next.Email.IgnorePatterns = mergeUnique(next.Email.IgnorePatterns, raw.Email.IgnorePatterns)
+			if raw.Email.PersonalPatterns != nil {
+				next.Email.PersonalPatterns = raw.Email.PersonalPatterns
+			}
+			if raw.Email.WorkPatterns != nil {
+				next.Email.WorkPatterns = raw.Email.WorkPatterns
+			}
+			if raw.Email.IgnorePatterns != nil {
+				next.Email.IgnorePatterns = mergeUnique(SearchEngineTitlePatterns, raw.Email.IgnorePatterns)
+			}
 		}
 		if raw.BlockedSites != nil {
 			if raw.BlockedSites.Enabled != nil {
 				next.BlockedSites.Enabled = *raw.BlockedSites.Enabled
 			}
-			next.BlockedSites.Patterns = mergeUnique(next.BlockedSites.Patterns, raw.BlockedSites.Patterns)
+			if raw.BlockedSites.Patterns != nil {
+				next.BlockedSites.Patterns = raw.BlockedSites.Patterns
+			}
 			if raw.BlockedSites.Message != nil {
 				next.BlockedSites.Message = *raw.BlockedSites.Message
 			}
-			next.BlockedSites.IgnorePatterns = mergeUnique(next.BlockedSites.IgnorePatterns, raw.BlockedSites.IgnorePatterns)
+			if raw.BlockedSites.IgnorePatterns != nil {
+				next.BlockedSites.IgnorePatterns = mergeUnique(SearchEngineTitlePatterns, raw.BlockedSites.IgnorePatterns)
+			}
 		}
 		if raw.Uploads != nil {
 			if raw.Uploads.Enabled != nil {
 				next.Uploads.Enabled = *raw.Uploads.Enabled
 			}
-			next.Uploads.WhitelistDomains = mergeUnique(next.Uploads.WhitelistDomains, raw.Uploads.WhitelistDomains)
-			next.Uploads.WhitelistApps = mergeUnique(next.Uploads.WhitelistApps, raw.Uploads.WhitelistApps)
+			if raw.Uploads.WhitelistDomains != nil {
+				next.Uploads.WhitelistDomains = raw.Uploads.WhitelistDomains
+			}
+			if raw.Uploads.WhitelistApps != nil {
+				next.Uploads.WhitelistApps = raw.Uploads.WhitelistApps
+			}
 		}
 
 		cm.mu.Lock()

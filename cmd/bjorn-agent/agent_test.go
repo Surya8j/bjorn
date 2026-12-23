@@ -20,7 +20,7 @@ func TestDomainBoundaryMatching(t *testing.T) {
 }
 
 func TestEvaluateWindowsBlockingAndAllowing(t *testing.T) {
-	cfgMgr := NewConfigManager()
+	cfgMgr := &ConfigManager{cfg: defaultConfig()}
 	cfgMgr.cfg.BlockedSites.IgnorePatterns = append(cfgMgr.cfg.BlockedSites.IgnorePatterns, "example-corp.com")
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
@@ -66,7 +66,7 @@ func TestScreenshotExecutableMatching(t *testing.T) {
 }
 
 func TestFileUploadWhitelistAndDetection(t *testing.T) {
-	cfgMgr := NewConfigManager()
+	cfgMgr := &ConfigManager{cfg: defaultConfig()}
 	cfgMgr.cfg.Uploads.WhitelistApps = []string{"slack"}
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
@@ -97,7 +97,7 @@ func TestFileUploadWhitelistAndDetection(t *testing.T) {
 }
 
 func TestIncognitoTabNameBlockingAndFFmpeg(t *testing.T) {
-	cfgMgr := NewConfigManager()
+	cfgMgr := &ConfigManager{cfg: defaultConfig()}
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
 
@@ -155,7 +155,7 @@ func TestIncognitoTabNameBlockingAndFFmpeg(t *testing.T) {
 }
 
 func TestSearchEngineQueriesWhitelisted(t *testing.T) {
-	cfgMgr := NewConfigManager()
+	cfgMgr := &ConfigManager{cfg: defaultConfig()}
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
 
