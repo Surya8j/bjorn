@@ -45,17 +45,6 @@ type Config struct {
 	LogPath          string             `json:"log_path"`
 }
 
-var PersonalWebmailURLs = []string{
-	"mail.yahoo.com",
-	"outlook.live.com",
-	"mail.proton.me",
-	"mail.protonmail.com",
-	"icloud.com/mail",
-	"mail.aol.com",
-	"mail.yandex.",
-	"mail.com",
-}
-
 var GoogleSuiteDomains = []string{
 	"drive.google.com",
 	"docs.google.com",
@@ -133,90 +122,21 @@ func defaultConfig() Config {
 		ShowIcon:        true,
 		WarningDuration: 5,
 		Screenshot: ScreenshotConfig{
-			Enabled: true,
-			SensitivePatterns: []string{
-				"intranet", "confidential", "internal", "admin",
-			},
-			IgnorePatterns: append([]string{}, SearchEngineTitlePatterns...),
+			Enabled:           true,
+			SensitivePatterns: []string{},
+			IgnorePatterns:    []string{},
 		},
 		Email: EmailConfig{
-			Enabled: true,
-			PersonalPatterns: []string{
-				"@gmail.com", "@googlemail.com", "@yahoo.com", "@yahoo.co.in", "@ymail.com", "@rocketmail.com",
-				"@outlook.com", "@hotmail.com", "@live.com", "@msn.com", "@protonmail.com", "@proton.me", "@pm.me",
-				"@tutanota.com", "@tuta.com", "@icloud.com", "@me.com", "@mac.com", "@zohomail.com", "@zoho.com",
-				"@zoho.in", "@aol.com", "@yandex.com", "@yandex.ru", "@mail.ru", "@gmx.com", "@gmx.net", "@web.de",
-				"@mail.com", "@fastmail.com", "@rediffmail.com", "@hushmail.com", "@hey.com",
-			},
-			WorkPatterns:   []string{},
-			IgnorePatterns: append([]string{}, SearchEngineTitlePatterns...),
+			Enabled:          true,
+			PersonalPatterns: []string{},
+			WorkPatterns:     []string{},
+			IgnorePatterns:   []string{},
 		},
 		BlockedSites: BlockedSitesConfig{
-			Enabled: true,
-			Patterns: []string{
-				"facebook.com", "fb.com", "messenger.com", "instagram.com", "threads.net",
-				"twitter.com", "x.com", "tiktok.com", "snapchat.com", "pinterest.com",
-				"reddit.com", "tumblr.com", "quora.com", "twitch.tv", "vk.com", "weibo.com",
-				"bsky.app", "mastodon.social", "discord.com", "discordapp.com", "discord.gg",
-				"web.whatsapp.com", "web.telegram.org", "telegram.org", "t.me",
-				"translate.goog", "web.archive.org", "archive.is", "archive.ph",
-				"mail.yahoo.com", "login.yahoo.com", "outlook.live.com", "hotmail.com",
-				"mail.proton.me", "proton.me", "mail.protonmail.com", "account.proton.me", "tuta.com", "mail.tutanota.com",
-				"icloud.com/mail", "mail.zoho.com", "mail.zoho.in", "mail.aol.com",
-				"mail.yandex.com", "mail.yandex.ru", "mail.ru", "gmx.com", "gmx.net", "web.de",
-				"mail.com", "fastmail.com", "rediffmail.com", "hushmail.com", "hey.com",
-				"temp-mail.org", "tempmail.com", "tempmailo.com", "10minutemail.com",
-				"guerrillamail.com", "sharklasers.com", "yopmail.com", "mailinator.com",
-				"maildrop.cc", "mohmal.com", "trashmail.com", "getnada.com", "burnermail.io",
-				"wormhole.app", "wetransfer.com", "we.tl", "mega.nz", "mega.co.nz", "mega.io", "mediafire.com",
-				"send-anywhere.com", "sendanywhere.com", "localsend.org", "web.localsend.org", "landrop.app",
-				"airmore.com", "web.airmore.com", "airdroid.com", "web.airdroid.com", "feem.io",
-				"ushareit.com", "xender.com", "web.xender.com", "zapya.net", "justbeamit.com",
-				"send.vis.ee", "send.bitwarden.com", "send.tresorit.com", "send.internxt.com", "internxt.com",
-				"masv.io", "massive.io", "mysmash.co", "transferxl.com", "transfernow.net",
-				"transferbigfiles.com", "mailbigfile.com", "pigeonfiles.com", "filetransfer.io",
-				"filesend.jp", "gigafile.nu", "firestorage.jp", "ydray.com", "uschovna.cz", "sprend.com",
-				"myairbridge.com", "sendthisfile.com", "dropsend.com", "fileshark.pl",
-				"zippyshare.com", "zippysha.re", "anonfile.com", "uloz.to", "ulozto.net",
-				"2shared.com", "depositfiles.com", "dfiles.eu", "filefactory.com", "uploaded.net",
-				"keep2share.cc", "k2s.cc", "hitfile.net", "wayupload.com", "alfafile.net", "filer.net",
-				"bunkr.si", "bunkr.ru", "bunkr.la", "cyberdrop.me", "saint2.su",
-				"oshi.at", "bashupload.com", "x0.at", "ttm.sh", "envs.sh", "kappa.lol",
-				"pomf.lain.la", "qu.ax", "fileditch.com", "volafile.org", "volafile.io",
-				"ufile.io", "uploadfiles.io", "easyupload.io", "anonsharing.com", "files.fm",
-				"file.al", "filecad.com", "filechan.org", "letsupload.io", "mirrorace.org",
-				"multiup.io", "mirrored.to", "jheberg.net", "reevown.com",
-				"koofr.eu", "koofr.net", "filen.io", "jottacloud.com", "degoo.com",
-				"terabox.com", "1024terabox.com", "dubox.com", "pan.baidu.com", "weiyun.com",
-				"115.com", "lanzoux.com", "lanzoui.com", "ctfile.com", "alipan.com", "aliyundrive.com",
-				"mypikpak.com", "blomp.com", "adrive.com", "opendrive.com", "idrive.com",
-				"put.io", "seedr.cc", "offcloud.com", "real-debrid.com", "alldebrid.com", "premiumize.me",
-				"dropbox.com", "onedrive.live.com", "1drv.ms", "box.com", "pcloud.com", "sync.com",
-				"icedrive.net", "tresorit.com", "icloud.com/iclouddrive", "gofile.io", "pixeldrain.com",
-				"catbox.moe", "litterbox.catbox.moe", "sendgb.com", "toffeeshare.com", "pairdrop.net",
-				"snapdrop.net", "sharedrop.io", "filepizza.com", "file.pizza", "blip.net", "file.io", "0x0.st",
-				"transfer.sh", "temp.sh", "tmpfiles.org", "uguu.se", "filebin.net", "1fichier.com",
-				"sendspace.com", "4shared.com", "rapidgator.net", "turbobit.net", "nitroflare.com",
-				"ddownload.com", "katfile.com", "anonfiles.com", "bayfiles.com", "buzzheavier.com",
-				"krakenfiles.com", "workupload.com", "dropmefiles.com", "swisstransfer.com",
-				"fromsmash.com", "limewire.com", "filemail.com", "hightail.com", "jumpshare.com",
-				"droplr.com", "streamable.com", "imgur.com", "imgbb.com", "postimages.org", "prnt.sc",
-				"gyazo.com", "lightshot.com", "pasteboard.co", "snipboard.io", "freeimage.host",
-				"imagebam.com", "imagevenue.com", "imgbox.com", "pixhost.to", "lensdump.com",
-				"vocaroo.com", "voca.ro", "whyp.it", "clyp.it", "sndup.net",
-				"pastebin.com", "paste.ee", "dpaste.org", "dpaste.com", "hastebin.com", "rentry.co",
-				"rentry.org", "justpaste.it", "justpaste.me", "ghostbin.com", "controlc.com", "privatebin.net",
-				"paste2.org", "ideone.com", "ctxt.io", "termbin.com", "sprunge.us", "0bin.net",
-				"privnote.com", "cryptobin.co", "zerobin.net", "pastes.io", "pastelink.net",
-				"textup.fr", "write.as", "telegra.ph", "graph.org", "heypasteit.com",
-				"file transfer", "share large files", "unlimited file transfer",
-				"send files online", "share files online", "upload and share files",
-				"private file sharing", "send large files", "free file transfer", "free file sharing",
-				"peer-to-peer file", "p2p file transfer", "share files privately", "anonymous file upload",
-				"temporary file host", "disposable temporary email",
-			},
+			Enabled:        true,
+			Patterns:       []string{},
 			Message:        "This site is blocked by your organization's security policy.",
-			IgnorePatterns: append([]string{}, SearchEngineTitlePatterns...),
+			IgnorePatterns: []string{},
 		},
 		Uploads: UploadsConfig{
 			Enabled:          true,
@@ -226,27 +146,6 @@ func defaultConfig() Config {
 		LogRetentionDays: 180,
 		LogPath:          "",
 	}
-}
-
-func mergeUnique(defaults, custom []string) []string {
-	if len(custom) == 0 {
-		return defaults
-	}
-	seen := make(map[string]struct{}, len(defaults)+len(custom))
-	out := make([]string, 0, len(defaults)+len(custom))
-	for _, s := range defaults {
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			out = append(out, s)
-		}
-	}
-	for _, s := range custom {
-		if _, ok := seen[s]; !ok {
-			seen[s] = struct{}{}
-			out = append(out, s)
-		}
-	}
-	return out
 }
 
 type ConfigManager struct {
@@ -356,7 +255,7 @@ func (cm *ConfigManager) Reload(force bool) bool {
 				next.Screenshot.SensitivePatterns = raw.Screenshot.SensitivePatterns
 			}
 			if raw.Screenshot.IgnorePatterns != nil {
-				next.Screenshot.IgnorePatterns = mergeUnique(SearchEngineTitlePatterns, raw.Screenshot.IgnorePatterns)
+				next.Screenshot.IgnorePatterns = raw.Screenshot.IgnorePatterns
 			}
 		}
 		if raw.Email != nil {
@@ -370,7 +269,7 @@ func (cm *ConfigManager) Reload(force bool) bool {
 				next.Email.WorkPatterns = raw.Email.WorkPatterns
 			}
 			if raw.Email.IgnorePatterns != nil {
-				next.Email.IgnorePatterns = mergeUnique(SearchEngineTitlePatterns, raw.Email.IgnorePatterns)
+				next.Email.IgnorePatterns = raw.Email.IgnorePatterns
 			}
 		}
 		if raw.BlockedSites != nil {
@@ -384,7 +283,7 @@ func (cm *ConfigManager) Reload(force bool) bool {
 				next.BlockedSites.Message = *raw.BlockedSites.Message
 			}
 			if raw.BlockedSites.IgnorePatterns != nil {
-				next.BlockedSites.IgnorePatterns = mergeUnique(SearchEngineTitlePatterns, raw.BlockedSites.IgnorePatterns)
+				next.BlockedSites.IgnorePatterns = raw.BlockedSites.IgnorePatterns
 			}
 		}
 		if raw.Uploads != nil {

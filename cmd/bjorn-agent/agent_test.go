@@ -21,7 +21,8 @@ func TestDomainBoundaryMatching(t *testing.T) {
 
 func TestEvaluateWindowsBlockingAndAllowing(t *testing.T) {
 	cfgMgr := &ConfigManager{cfg: defaultConfig()}
-	cfgMgr.cfg.BlockedSites.IgnorePatterns = append(cfgMgr.cfg.BlockedSites.IgnorePatterns, "example-corp.com")
+	cfgMgr.cfg.BlockedSites.Patterns = []string{"wormhole.app", "private file sharing"}
+	cfgMgr.cfg.BlockedSites.IgnorePatterns = []string{"example-corp.com"}
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
 
@@ -98,6 +99,7 @@ func TestFileUploadWhitelistAndDetection(t *testing.T) {
 
 func TestIncognitoTabNameBlockingAndFFmpeg(t *testing.T) {
 	cfgMgr := &ConfigManager{cfg: defaultConfig()}
+	cfgMgr.cfg.BlockedSites.Patterns = []string{"wormhole.app"}
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
 
@@ -156,6 +158,8 @@ func TestIncognitoTabNameBlockingAndFFmpeg(t *testing.T) {
 
 func TestSearchEngineQueriesWhitelisted(t *testing.T) {
 	cfgMgr := &ConfigManager{cfg: defaultConfig()}
+	cfgMgr.cfg.BlockedSites.Patterns = []string{"wormhole.app", "wetransfer.com", "facebook.com", "private file sharing"}
+	cfgMgr.cfg.Email.PersonalPatterns = []string{"@gmail.com"}
 	scanner := NewSessionScanner()
 	engine := NewEngine(cfgMgr, scanner)
 

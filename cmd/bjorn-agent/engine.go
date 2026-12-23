@@ -509,7 +509,6 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 
 func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTabs []SessionTab) bool {
 	personalPatterns := toLowerSlice(cfg.Email.PersonalPatterns)
-	workPatterns := toLowerSlice(cfg.Email.WorkPatterns)
 	ignorePatterns := toLowerSlice(cfg.Email.IgnorePatterns)
 	if len(personalPatterns) == 0 {
 		return false
@@ -538,7 +537,6 @@ func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTab
 				continue
 			}
 			urlLower := strings.ToLower(tab.URL)
-			tabTitleLower := strings.ToLower(tab.Title)
 			accountEmail := strings.ToLower(tab.AccountEmail)
 
 			for _, pat := range personalPatterns {
@@ -565,20 +563,6 @@ func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTab
 						} else {
 							detectedPattern = "unauthorized_gaia:" + gid
 						}
-						detectedURL = tab.URL
-						break
-					}
-				}
-			}
-			if detectedPattern != "" {
-				break
-			}
-
-			hasWork := containsAny(urlLower, workPatterns) || containsAny(accountEmail, workPatterns) || containsAny(tabTitleLower, workPatterns)
-			if !hasWork {
-				for _, wURL := range PersonalWebmailURLs {
-					if strings.Contains(urlLower, wURL) {
-						detectedPattern = wURL
 						detectedURL = tab.URL
 						break
 					}
