@@ -42,7 +42,7 @@ type SystemMonitor struct {
 	knownUploadFds map[string]bool
 	knownPrintPids map[int]bool
 	knownToolPids  map[int]bool
-	knownFiles     map[string]bool
+	knownFiles     map[string]int64
 	watchDirs      []string
 }
 
@@ -100,7 +100,7 @@ func NewSystemMonitor(engine *Engine) *SystemMonitor {
 		knownUploadFds: make(map[string]bool),
 		knownPrintPids: make(map[int]bool),
 		knownToolPids:  make(map[int]bool),
-		knownFiles:     make(map[string]bool),
+		knownFiles:     make(map[string]int64),
 		watchDirs:      dirs,
 	}
 	sm.seedFiles()
@@ -117,7 +117,9 @@ func (sm *SystemMonitor) seedFiles() {
 		}
 		for _, ent := range entries {
 			if !ent.IsDir() {
-				sm.knownFiles[filepath.Join(d, ent.Name())] = true
+				if info, err := ent.Info(); err == nil {
+					sm.knownFiles[filepath.Join(d, ent.Name())] = info.ModTime().UnixNano()
+				}
 			}
 		}
 	}
@@ -177,6 +179,9 @@ func (sm *SystemMonitor) scanXbelUploads(onWarn func(), seedOnly bool) {
 			key := decodedPath + "|" + appName + "|" + modStr
 			if sm.knownXbelKeys[key] {
 				continue
+			}
+			if len(sm.knownXbelKeys) > 1000 {
+				sm.knownXbelKeys = make(map[string]bool)
 			}
 			sm.knownXbelKeys[key] = true
 			if seedOnly {
@@ -272,6 +277,16 @@ func parseURIListToFiles(raw string) []string {
 }
 
 func readDroppedFileURIs() []string {
+	if os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("XDG_SESSION_TYPE") == "wayland" {
+		wctx, wcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+		if out, err := exec.CommandContext(wctx, "wl-paste", "--no-newline", "--type", "text/uri-list").Output(); err == nil && len(out) > 0 {
+			wcancel()
+			if files := parseURIListToFiles(string(out)); len(files) > 0 {
+				return files
+			}
+		}
+		wcancel()
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 600*time.Millisecond)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, "xclip", "-o", "-selection", "XdndSelection", "-t", "text/uri-list").Output(); err == nil && len(out) > 0 {
@@ -296,14 +311,37 @@ except Exception:
 	return nil
 }
 
-func isWhitelistedTarget(args []string, whitelistDomains []string) bool {
-	joined := strings.ToLower(strings.Join(args, " "))
-	if strings.Contains(joined, "localhost:") || strings.Contains(joined, "127.0.0.1:") || strings.Contains(joined, "@localhost") || strings.Contains(joined, "@127.0.0.1") {
+func isWhitelistedDestinationArg(dstArg string, whitelistDomains []string) bool {
+	dst := strings.ToLower(strings.TrimSpace(dstArg))
+	if dst == "" {
+		return false
+	}
+	if strings.Contains(dst, "://") {
+		if matchesDomainInURL(dst, "localhost") || matchesDomainInURL(dst, "127.0.0.1") {
+			return true
+		}
+		for _, wd := range whitelistDomains {
+			wd = strings.ToLower(strings.TrimSpace(wd))
+			if wd != "" && matchesDomainInURL(dst, wd) {
+				return true
+			}
+		}
+		return false
+	}
+	// Remote host:path syntax (e.g. user@host:/path or host:path)
+	hostPart := dst
+	if colonIdx := strings.IndexByte(hostPart, ':'); colonIdx != -1 {
+		hostPart = hostPart[:colonIdx]
+	}
+	if atIdx := strings.LastIndexByte(hostPart, '@'); atIdx != -1 {
+		hostPart = hostPart[atIdx+1:]
+	}
+	if hostPart == "localhost" || hostPart == "127.0.0.1" {
 		return true
 	}
 	for _, wd := range whitelistDomains {
 		wd = strings.ToLower(strings.TrimSpace(wd))
-		if wd != "" && strings.Contains(joined, wd) {
+		if wd != "" && (hostPart == wd || strings.HasSuffix(hostPart, "."+wd)) {
 			return true
 		}
 	}
@@ -332,6 +370,15 @@ func isRemoteSpec(arg string) bool {
 	return strings.Contains(arg, ":")
 }
 
+func hasWhitelistedURLArg(args []string, whitelistDomains []string) bool {
+	for _, a := range args {
+		if strings.Contains(a, "://") && isWhitelistedDestinationArg(a, whitelistDomains) {
+			return true
+		}
+	}
+	return false
+}
+
 func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, string) {
 	parts := strings.Split(string(rawCmd), "\x00")
 	var args []string
@@ -343,27 +390,43 @@ func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, s
 	if len(args) < 2 {
 		return "", ""
 	}
-	if isWhitelistedTarget(args[1:], whitelistDomains) {
-		return "", ""
-	}
 	exe := strings.ToLower(filepath.Base(args[0]))
 	switch exe {
 	case "curl":
+		if hasWhitelistedURLArg(args[1:], whitelistDomains) {
+			return "", ""
+		}
 		for i := 1; i < len(args); i++ {
 			a := args[i]
 			if (a == "-T" || a == "--upload-file") && i+1 < len(args) {
 				return "curl", args[i+1]
 			}
-			if (a == "-F" || a == "--form" || a == "--data-binary") && i+1 < len(args) && strings.Contains(args[i+1], "@") {
+			if (a == "-F" || a == "--form" || a == "-d" || a == "--data" || a == "--data-binary" || a == "--data-raw" || a == "--data-urlencode") && i+1 < len(args) && strings.Contains(args[i+1], "@") {
 				idx := strings.Index(args[i+1], "@")
 				return "curl", args[i+1][idx+1:]
 			}
-			if strings.HasPrefix(a, "-F") && strings.Contains(a, "@") {
+			if (strings.HasPrefix(a, "-F") || strings.HasPrefix(a, "-d") || strings.HasPrefix(a, "--data")) && strings.Contains(a, "@") {
 				idx := strings.Index(a, "@")
 				return "curl", a[idx+1:]
 			}
 		}
+	case "wget":
+		if hasWhitelistedURLArg(args[1:], whitelistDomains) {
+			return "", ""
+		}
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			if a == "--post-file" && i+1 < len(args) {
+				return "wget", args[i+1]
+			}
+			if strings.HasPrefix(a, "--post-file=") {
+				return "wget", strings.TrimPrefix(a, "--post-file=")
+			}
+		}
 	case "xh", "http", "https":
+		if hasWhitelistedURLArg(args[1:], whitelistDomains) {
+			return "", ""
+		}
 		for i := 1; i < len(args); i++ {
 			a := args[i]
 			if !strings.HasPrefix(a, "-") && strings.Contains(a, "@") && !strings.Contains(a, "://") {
@@ -384,7 +447,7 @@ func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, s
 			if (args[i] == "copy" || args[i] == "sync" || args[i] == "move") && i+2 < len(args) {
 				src := args[i+1]
 				dst := args[i+2]
-				if !isRemoteSpec(src) && isRemoteSpec(dst) {
+				if !isRemoteSpec(src) && isRemoteSpec(dst) && !isWhitelistedDestinationArg(dst, whitelistDomains) {
 					return "rclone", src
 				}
 			}
@@ -396,7 +459,7 @@ func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, s
 		if len(pos) >= 2 {
 			src := pos[0]
 			dst := pos[len(pos)-1]
-			if !isRemoteSpec(src) && isRemoteSpec(dst) {
+			if !isRemoteSpec(src) && isRemoteSpec(dst) && !isWhitelistedDestinationArg(dst, whitelistDomains) {
 				return "scp", src
 			}
 		}
@@ -407,11 +470,15 @@ func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, s
 		if len(pos) >= 2 {
 			src := pos[0]
 			dst := pos[len(pos)-1]
-			if !isRemoteSpec(src) && isRemoteSpec(dst) {
+			if !isRemoteSpec(src) && isRemoteSpec(dst) && !isWhitelistedDestinationArg(dst, whitelistDomains) {
 				return "rsync", src
 			}
 		}
 	case "sftp", "ftp":
+		pos := extractNonFlagArgs(args[1:], map[string]bool{"-P": true, "-i": true, "-F": true, "-J": true, "-o": true, "-b": true})
+		if len(pos) > 0 && isWhitelistedDestinationArg(pos[len(pos)-1], whitelistDomains) {
+			return "", ""
+		}
 		for i := 1; i < len(args); i++ {
 			if args[i] == "-b" && i+1 < len(args) {
 				return exe, args[i+1]
@@ -422,7 +489,7 @@ func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, s
 			if args[i] == "s3" && i+3 < len(args) && (args[i+1] == "cp" || args[i+1] == "sync" || args[i+1] == "mv") {
 				src := args[i+2]
 				dst := args[i+3]
-				if !strings.HasPrefix(src, "s3://") && strings.HasPrefix(dst, "s3://") {
+				if !strings.HasPrefix(src, "s3://") && strings.HasPrefix(dst, "s3://") && !isWhitelistedDestinationArg(dst, whitelistDomains) {
 					return "aws-s3", src
 				}
 			}
@@ -432,7 +499,7 @@ func matchCLIUploadCommand(rawCmd []byte, whitelistDomains ...string) (string, s
 			if (args[i] == "cp" || args[i] == "rsync" || args[i] == "mv") && i+2 < len(args) {
 				src := args[i+1]
 				dst := args[i+2]
-				if !strings.HasPrefix(src, "gs://") && strings.HasPrefix(dst, "gs://") {
+				if !strings.HasPrefix(src, "gs://") && strings.HasPrefix(dst, "gs://") && !isWhitelistedDestinationArg(dst, whitelistDomains) {
 					return "gsutil", src
 				}
 			}
@@ -492,22 +559,16 @@ func (sm *SystemMonitor) isUserUploadableFile(target string) bool {
 	if !strings.HasPrefix(target, sm.homeDir+"/") {
 		return false
 	}
-	if strings.HasSuffix(target, ".crdownload") || strings.HasSuffix(target, ".part") || strings.HasSuffix(target, ".tmp") {
+	// Ignore hidden dot-directories (.config, .local, .cache, .mozilla, .git, etc.)
+	rel := strings.TrimPrefix(target, sm.homeDir+"/")
+	if strings.HasPrefix(rel, ".") || strings.Contains(rel, "/.") {
 		return false
 	}
-	userDirs := []string{
-		filepath.Join(sm.homeDir, "Downloads") + "/",
-		filepath.Join(sm.homeDir, "Documents") + "/",
-		filepath.Join(sm.homeDir, "Desktop") + "/",
-		filepath.Join(sm.homeDir, "Pictures") + "/",
-		filepath.Join(sm.homeDir, "Videos") + "/",
+	if strings.HasSuffix(target, ".crdownload") || strings.HasSuffix(target, ".part") || strings.HasSuffix(target, ".tmp") || strings.HasSuffix(target, ".swp") || strings.HasSuffix(target, ".lock") {
+		return false
 	}
-	for _, d := range userDirs {
-		if strings.HasPrefix(target, d) {
-			if st, err := os.Stat(target); err == nil && !st.IsDir() {
-				return true
-			}
-		}
+	if st, err := os.Stat(target); err == nil && !st.IsDir() {
+		return true
 	}
 	return false
 }
@@ -602,6 +663,10 @@ func (sm *SystemMonitor) scanProc(onWarn func(), seedOnly bool) {
 
 func (sm *SystemMonitor) scanFiles(onWarn func()) {
 	now := time.Now()
+	if len(sm.knownFiles) > 2000 {
+		sm.knownFiles = make(map[string]int64)
+		sm.seedFiles()
+	}
 	for _, d := range sm.watchDirs {
 		entries, err := os.ReadDir(d)
 		if err != nil {
@@ -611,24 +676,35 @@ func (sm *SystemMonitor) scanFiles(onWarn func()) {
 			if ent.IsDir() {
 				continue
 			}
-			fpath := filepath.Join(d, ent.Name())
-			if sm.knownFiles[fpath] {
+			info, err := ent.Info()
+			if err != nil {
 				continue
 			}
-			sm.knownFiles[fpath] = true
-			info, err := ent.Info()
-			if err != nil || now.Sub(info.ModTime()) > 10*time.Second {
+			mtime := info.ModTime().UnixNano()
+			fpath := filepath.Join(d, ent.Name())
+			if prevMtime, seen := sm.knownFiles[fpath]; seen && prevMtime == mtime {
+				continue
+			}
+			sm.knownFiles[fpath] = mtime
+			if now.Sub(info.ModTime()) > 10*time.Second {
 				continue
 			}
 			lower := strings.ToLower(ent.Name())
-			isDownloadsDir := strings.HasSuffix(d, "Downloads")
-			if isDownloadsDir {
-				// In ~/Downloads, only trigger on explicit screenshot/screencast filenames (e.g. Chrome/Firefox DevTools screenshot)
-				if strings.Contains(lower, "screenshot") {
-					if sm.engine.OnScreenshotDetected("file_monitor", "devtools-screenshot", nil) && onWarn != nil {
+			baseDir := filepath.Base(d)
+			isDedicatedCaptureDir := baseDir == "Screenshots" || baseDir == "Screencasts"
+			if !isDedicatedCaptureDir {
+				// Outside dedicated Screenshots/Screencasts folders, require explicit capture naming
+				if strings.Contains(lower, "screenshot") || strings.Contains(lower, "flameshot") ||
+					strings.Contains(lower, "spectacle") || strings.Contains(lower, "ksnip") ||
+					strings.Contains(lower, "scrot") || strings.Contains(lower, "maim") || strings.Contains(lower, "grim") {
+					tool := "screenshot-file"
+					if baseDir == "Downloads" {
+						tool = "devtools-screenshot"
+					}
+					if sm.engine.OnScreenshotDetected("file_monitor", tool, nil) && onWarn != nil {
 						onWarn()
 					}
-				} else if strings.Contains(lower, "screencast") {
+				} else if strings.Contains(lower, "screencast") || strings.Contains(lower, "kazam") || strings.Contains(lower, "kooha") {
 					if sm.engine.OnScreenshotDetected("file_monitor", "screencast-file", nil) && onWarn != nil {
 						onWarn()
 					}

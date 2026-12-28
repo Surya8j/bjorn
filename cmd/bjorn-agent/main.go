@@ -65,16 +65,12 @@ func isAuthorizedBridgePeer(conn net.Conn) bool {
 	}
 	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", cred.Pid))
 	if err == nil {
-		base := strings.ToLower(filepath.Base(exe))
-		if strings.Contains(base, "gnome-shell") || strings.Contains(base, "kwin") || base == "gjs" || base == "gjs-console" {
-			return true
-		}
-	}
-	commBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", cred.Pid))
-	if err == nil {
-		comm := strings.ToLower(strings.TrimSpace(string(commBytes)))
-		if strings.Contains(comm, "gnome-shell") || strings.Contains(comm, "kwin") || comm == "gjs" || comm == "gjs-console" {
-			return true
+		exe = strings.TrimSuffix(exe, " (deleted)")
+		if strings.HasPrefix(exe, "/usr/bin/") || strings.HasPrefix(exe, "/bin/") || strings.HasPrefix(exe, "/usr/libexec/") || strings.HasPrefix(exe, "/usr/lib/") {
+			base := strings.ToLower(filepath.Base(exe))
+			if base == "gnome-shell" || base == "kwin_wayland" || base == "kwin_x11" {
+				return true
+			}
 		}
 	}
 	return false
@@ -156,7 +152,7 @@ func getStandaloneVisibleWindows(scanner *SessionScanner, cfg Config) []WindowIn
 	}
 	// On Wayland desktops without a GNOME bridge (e.g. Fedora KDE Wayland), native Wayland browsers
 	// do not appear in X11 xprop. Synthesize active browser windows directly from active session tabs.
-	if !hasBrowserWin && hasRunningBrowserProcess() {
+	if !hasBrowserWin && (os.Getenv("XDG_SESSION_TYPE") == "wayland" || os.Getenv("WAYLAND_DISPLAY") != "") && hasRunningBrowserProcess() {
 		tabs := scanner.GetOpenSessionTabs(cfg)
 		for i, t := range tabs {
 			if !t.Active {
@@ -184,19 +180,23 @@ func getStandaloneVisibleWindows(scanner *SessionScanner, cfg Config) []WindowIn
 type OverlayController struct {
 	mu      sync.Mutex
 	cmd     *exec.Cmd
-	lastMsg string
+	running bool
 }
 
 func (oc *OverlayController) Show(msg string) {
 	oc.mu.Lock()
 	defer oc.mu.Unlock()
-	if oc.cmd != nil && oc.cmd.Process != nil && oc.cmd.ProcessState == nil {
+	if oc.running && oc.cmd != nil && oc.cmd.Process != nil {
 		return
 	}
 	pyCode := fmt.Sprintf(`import re, subprocess, sys
 
 msg = %q
 hint = "Press Ctrl + W to close the blocked tab."
+
+def forward_ctrl_w(_event=None):
+    subprocess.Popen(["xdotool", "key", "ctrl+w"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    sys.exit(0)
 
 try:
     import tkinter as tk
@@ -215,8 +215,14 @@ try:
         win = tk.Toplevel(root)
         win.overrideredirect(True)
         win.attributes("-topmost", True)
+        try:
+            win.attributes("-type", "splash")
+        except Exception:
+            pass
         win.geometry(f"{w}x{h}+{x}+{y}")
         win.configure(bg="#0f0f14")
+        win.bind("<Control-w>", forward_ctrl_w)
+        win.bind("<Control-W>", forward_ctrl_w)
         frame = tk.Frame(win, bg="#0f0f14")
         frame.place(relx=0.5, rely=0.5, anchor="center")
         tk.Label(frame, text="Access Blocked", fg="#ff4444", bg="#0f0f14", font=("Sans", 32, "bold")).pack(pady=(0, 12))
@@ -237,6 +243,11 @@ for qt_mod in ("PyQt6", "PyQt5", "PySide6"):
         for screen in app.screens():
             geom = screen.geometry()
             w = QtWidgets.QWidget()
+            try:
+                w.setAttribute(QtCore.Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+                w.setWindowFlags(QtCore.Qt.WindowType.WindowStaysOnTopHint | QtCore.Qt.WindowType.FramelessWindowHint | QtCore.Qt.WindowType.WindowDoesNotAcceptFocus)
+            except Exception:
+                pass
             w.setStyleSheet("background-color: #0f0f14;")
             w.setGeometry(geom)
             layout = QtWidgets.QVBoxLayout(w)
@@ -260,7 +271,16 @@ for qt_mod in ("PyQt6", "PyQt5", "PySide6"):
 	cmd := exec.Command("python3", "-c", pyCode)
 	if err := cmd.Start(); err == nil {
 		oc.cmd = cmd
-		go func(c *exec.Cmd) { _ = c.Wait() }(cmd)
+		oc.running = true
+		go func(c *exec.Cmd) {
+			_ = c.Wait()
+			oc.mu.Lock()
+			if oc.cmd == c {
+				oc.running = false
+				oc.cmd = nil
+			}
+			oc.mu.Unlock()
+		}(cmd)
 	}
 }
 
@@ -270,6 +290,7 @@ func (oc *OverlayController) Dismiss() {
 	if oc.cmd != nil && oc.cmd.Process != nil {
 		_ = oc.cmd.Process.Kill()
 		oc.cmd = nil
+		oc.running = false
 	}
 }
 
@@ -281,6 +302,16 @@ func main() {
 	overlay := &OverlayController{}
 
 	sockPath := getSocketPath()
+	lockPath := sockPath + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err == nil {
+		if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+			// Another bjorn-agent instance is already running for this user
+			os.Exit(0)
+		}
+		defer lockFile.Close()
+	}
+
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
@@ -329,6 +360,7 @@ func main() {
 				}
 				sc := bufio.NewScanner(c)
 				sc.Buffer(make([]byte, 256*1024), 1024*1024)
+				_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 				for sc.Scan() {
 					_ = c.SetDeadline(time.Now().Add(2 * time.Second))
 					touchBridge()
@@ -353,7 +385,14 @@ func main() {
 						resp = map[string]bool{"warn": warn}
 					case "dnd_drop":
 						warn := false
-						for _, fp := range readDroppedFileURIs() {
+						var files []string
+						if req.FilePath != "" {
+							files = parseURIListToFiles(req.FilePath)
+						}
+						if len(files) == 0 {
+							files = readDroppedFileURIs()
+						}
+						for _, fp := range files {
 							if engine.OnFileUploadDetected("drag_and_drop", fp, req.Tool, req.Windows) {
 								warn = true
 							}

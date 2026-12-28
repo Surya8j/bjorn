@@ -3,14 +3,13 @@ set -e
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 GNOME_VERSION=$(gnome-shell --version 2>/dev/null | grep -oP '\d+' | head -1)
+[ -n "$1" ] && GNOME_VERSION="$1"
 
 if [ -z "$GNOME_VERSION" ]; then
     echo "ERROR: Could not detect GNOME Shell version."
-    echo "Usage: ./build.sh [42|43|44|45|46|47]"
+    echo "Usage: ./build.sh [42|43|44|45|46|47|48|49]"
     exit 1
 fi
-
-[ -n "$1" ] && GNOME_VERSION="$1"
 
 echo "==> Detected GNOME Shell version: $GNOME_VERSION"
 

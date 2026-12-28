@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -109,9 +110,14 @@ func (e *Engine) LogEvent(ev map[string]any) {
 	if err != nil {
 		return
 	}
-	f, err := os.OpenFile(e.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	f, err := os.OpenFile(e.logPath, os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
-		return
+		if os.IsNotExist(err) {
+			f, err = os.OpenFile(e.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+		}
+		if err != nil {
+			return
+		}
 	}
 	defer f.Close()
 	_, _ = f.Write(append(line, '\n'))
@@ -130,11 +136,13 @@ func (e *Engine) CleanupLog() {
 	cutoff := time.Now().Add(-time.Duration(days) * 24 * time.Hour)
 	lines := strings.Split(string(raw), "\n")
 	var kept []string
+	nonEmptyCount := 0
 	for _, l := range lines {
 		l = strings.TrimSpace(l)
 		if l == "" {
 			continue
 		}
+		nonEmptyCount++
 		var obj struct {
 			Timestamp string `json:"timestamp"`
 		}
@@ -144,7 +152,7 @@ func (e *Engine) CleanupLog() {
 			}
 		}
 	}
-	if len(kept) != len(lines) {
+	if len(kept) != nonEmptyCount {
 		out := ""
 		if len(kept) > 0 {
 			out = strings.Join(kept, "\n") + "\n"
@@ -169,9 +177,9 @@ func isBrowserWindow(w WindowInfo) bool {
 	return false
 }
 
-func matchWindowWithSessionTabs(w WindowInfo, sessionTabs []SessionTab) []SessionTab {
+func matchWindowWithSessionTabs(w WindowInfo, sessionTabs []SessionTab) ([]SessionTab, bool) {
 	if isIncognitoWindow(w) {
-		return nil
+		return nil, false
 	}
 	titleLower := strings.ToLower(w.Title)
 	wmc := strings.ToLower(w.WMClass)
@@ -179,11 +187,11 @@ func matchWindowWithSessionTabs(w WindowInfo, sessionTabs []SessionTab) []Sessio
 	if isPip {
 		var out []SessionTab
 		for _, t := range sessionTabs {
-			if t.URL != "" {
+			if t.URL != "" && t.Active {
 				out = append(out, t)
 			}
 		}
-		return out
+		return out, false
 	}
 
 	isFF := strings.Contains(wmc, "firefox") || strings.Contains(wmc, "librewolf") || strings.Contains(wmc, "zen")
@@ -212,9 +220,9 @@ func matchWindowWithSessionTabs(w WindowInfo, sessionTabs []SessionTab) []Sessio
 			}
 		}
 		if len(active) > 0 {
-			return active
+			return active, true
 		}
-		return titleMatches
+		return titleMatches, true
 	}
 
 	var active []SessionTab
@@ -223,7 +231,7 @@ func matchWindowWithSessionTabs(w WindowInfo, sessionTabs []SessionTab) []Sessio
 			active = append(active, t)
 		}
 	}
-	return active
+	return active, false
 }
 
 var googleSearchURLRe = regexp.MustCompile(`^https?://(?:www\.)?google\.[a-z.]+/(?:search|webhp|\?q=|#q=)`)
@@ -241,26 +249,35 @@ func isSearchEngineTitle(titleLower string) bool {
 }
 
 func matchesDomainInURL(urlLower, domainPat string) bool {
+	urlLower = strings.TrimSpace(strings.ToLower(urlLower))
+	domainPat = strings.TrimSpace(strings.ToLower(domainPat))
 	if urlLower == "" || domainPat == "" {
 		return false
 	}
-	idx := strings.Index(urlLower, domainPat)
-	if idx == -1 {
+	rawURL := urlLower
+	if !strings.Contains(rawURL, "://") {
+		rawURL = "https://" + rawURL
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
 		return false
 	}
-	if idx > 0 {
-		before := urlLower[idx-1]
-		if before != '/' && before != '.' {
-			return false
-		}
-		if before == '/' && idx >= 2 && urlLower[idx-2] != '/' {
-			return false
-		}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return false
 	}
-	afterIdx := idx + len(domainPat)
-	if afterIdx < len(urlLower) {
-		after := urlLower[afterIdx]
-		if after != '/' && after != ':' && after != '?' && after != '#' {
+	domainHost := domainPat
+	domainPath := ""
+	if slashIdx := strings.IndexByte(domainPat, '/'); slashIdx != -1 {
+		domainHost = domainPat[:slashIdx]
+		domainPath = domainPat[slashIdx:]
+	}
+	if host != domainHost && !strings.HasSuffix(host, "."+domainHost) {
+		return false
+	}
+	if domainPath != "" {
+		uPath := strings.ToLower(u.Path)
+		if !strings.HasPrefix(uPath, domainPath) {
 			return false
 		}
 	}
@@ -282,15 +299,10 @@ func matchesSitePattern(textLower, pat string, isURL bool) bool {
 	return strings.Contains(textLower, pat)
 }
 
-func isTitleIgnored(titleLower string, matchedTabs []SessionTab, ignorePatterns []string) bool {
-	if len(matchedTabs) > 0 {
+func isTitleIgnored(titleLower string, matchedTabs []SessionTab, titleMatched bool, ignorePatterns []string) bool {
+	if len(matchedTabs) > 0 && titleMatched {
 		allTabsIgnored := true
-		anyTitleMatched := false
 		for _, t := range matchedTabs {
-			tt := strings.ToLower(t.Title)
-			if len(tt) >= 3 && strings.Contains(titleLower, tt) {
-				anyTitleMatched = true
-			}
 			if isSearchEngineURL(t.URL) {
 				continue
 			}
@@ -307,10 +319,6 @@ func isTitleIgnored(titleLower string, matchedTabs []SessionTab, ignorePatterns 
 			}
 		}
 		if allTabsIgnored {
-			return true
-		}
-		// If the browser window title already shows a search engine query before the 2.5s session file flush
-		if !anyTitleMatched && isSearchEngineTitle(titleLower) {
 			return true
 		}
 		return false
@@ -370,7 +378,7 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 	patterns := toLowerSlice(cfg.BlockedSites.Patterns)
 	ignorePatterns := toLowerSlice(cfg.BlockedSites.IgnorePatterns)
 	personalPatterns := toLowerSlice(cfg.Email.PersonalPatterns)
-	if len(patterns) == 0 {
+	if len(patterns) == 0 && (!cfg.Email.Enabled || len(personalPatterns) == 0) {
 		return false
 	}
 
@@ -380,8 +388,8 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 			continue
 		}
 		title := strings.ToLower(win.Title)
-		matchedTabs := matchWindowWithSessionTabs(win, sessionTabs)
-		if isTitleIgnored(title, matchedTabs, ignorePatterns) {
+		matchedTabs, titleMatched := matchWindowWithSessionTabs(win, sessionTabs)
+		if isTitleIgnored(title, matchedTabs, titleMatched, ignorePatterns) {
 			continue
 		}
 
@@ -446,11 +454,11 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 			}
 		}
 
-		// 2. Fallback: window title only when no session URL is available (e.g. Incognito) or for phrase/email heuristics
+		// 2. Fallback: window title when no session tab matched the window title (e.g. Incognito or <2.5s before flush)
 		if matchedPattern == "" {
 			for _, pat := range patterns {
 				isDomainLike := !strings.Contains(pat, " ") && strings.Contains(pat, ".") && !strings.HasPrefix(pat, "@")
-				if isDomainLike && len(matchedTabs) > 0 {
+				if isDomainLike && titleMatched {
 					continue
 				}
 				if matchesSitePattern(title, pat, false) {
@@ -520,8 +528,8 @@ func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTab
 			continue
 		}
 		title := strings.ToLower(win.Title)
-		matchedTabs := matchWindowWithSessionTabs(win, sessionTabs)
-		if isTitleIgnored(title, matchedTabs, ignorePatterns) {
+		matchedTabs, titleMatched := matchWindowWithSessionTabs(win, sessionTabs)
+		if isTitleIgnored(title, matchedTabs, titleMatched, ignorePatterns) {
 			continue
 		}
 
@@ -651,8 +659,8 @@ func (e *Engine) OnScreenshotDetected(source, tool string, windows []WindowInfo)
 			continue
 		}
 		title := strings.ToLower(win.Title)
-		matchedTabs := matchWindowWithSessionTabs(win, sessionTabs)
-		if isTitleIgnored(title, matchedTabs, ignorePatterns) {
+		matchedTabs, titleMatched := matchWindowWithSessionTabs(win, sessionTabs)
+		if isTitleIgnored(title, matchedTabs, titleMatched, ignorePatterns) {
 			continue
 		}
 
@@ -682,10 +690,12 @@ func (e *Engine) OnScreenshotDetected(source, tool string, windows []WindowInfo)
 					break
 				}
 			}
-			continue
+			if matched || titleMatched {
+				continue
+			}
 		}
 
-		// 2. Fallback: only use window title when no session URL could be resolved (e.g. Incognito window)
+		// 2. Fallback: use window title when no session URL matched the window title (e.g. Incognito or <2.5s before flush)
 		for _, pat := range patterns {
 			if strings.Contains(title, pat) {
 				sensitive = append(sensitive, map[string]string{
@@ -767,33 +777,92 @@ func (e *Engine) OnFileUploadDetected(method, filePath, appHint string, windows 
 		windows = e.GetLatestWindows()
 	}
 
-	// Determine target window (prefer focused window, or browser window if appHint is a browser)
-	var targetWin WindowInfo
-	hintIsBrowser := isBrowserHint(appHint)
-	for _, w := range windows {
-		if w.Focused {
-			targetWin = w
-			break
+	now := time.Now()
+	e.mu.Lock()
+	if len(e.seenUploads) > 200 {
+		for k, ts := range e.seenUploads {
+			if now.Sub(ts) > 60*time.Second {
+				delete(e.seenUploads, k)
+			}
 		}
 	}
-	if targetWin.ID == "" && hintIsBrowser {
+	e.mu.Unlock()
+
+	whitelistDomains := toLowerSlice(cfg.Uploads.WhitelistDomains)
+	whitelistApps := toLowerSlice(cfg.Uploads.WhitelistApps)
+
+	// 1. CLI Upload (curl, scp, rsync, rclone, wormhole, aws-s3, etc.): always log appHint directly
+	if method == "cli_upload" {
+		if containsAny(strings.ToLower(appHint), whitelistApps) {
+			return false
+		}
+		dedupeKey := fmt.Sprintf("cli:%s:%s", filePath, appHint)
+		e.mu.Lock()
+		if prev, ok := e.seenUploads[dedupeKey]; ok && now.Sub(prev) < 10*time.Second {
+			e.mu.Unlock()
+			return false
+		}
+		e.seenUploads[dedupeKey] = now
+		e.mu.Unlock()
+
+		var focusedTitle string
 		for _, w := range windows {
-			if isBrowserWindow(w) {
+			if w.Focused {
+				focusedTitle = w.Title
+				break
+			}
+		}
+		e.LogEvent(map[string]any{
+			"timestamp":        now.UTC().Format(time.RFC3339Nano),
+			"event_type":       "file_upload_detected",
+			"hostname":         e.hostname,
+			"user":             e.username,
+			"detection_source": "upload_monitor",
+			"upload_method":    method,
+			"file_name":        fileName,
+			"file_path":        filePath,
+			"file_size_bytes":  fileSize,
+			"file_size_human":  formatBytes(fileSize),
+			"app":              appHint,
+			"window_title":     focusedTitle,
+		})
+		return true
+	}
+
+	// Determine target window (when appHint is a browser, only match browser windows)
+	var targetWin WindowInfo
+	hintIsBrowser := isBrowserHint(appHint)
+	if hintIsBrowser {
+		for _, w := range windows {
+			if w.Focused && isBrowserWindow(w) {
+				targetWin = w
+				break
+			}
+		}
+		if targetWin.ID == "" {
+			for _, w := range windows {
+				if isBrowserWindow(w) {
+					targetWin = w
+					break
+				}
+			}
+		}
+	} else {
+		for _, w := range windows {
+			if w.Focused {
 				targetWin = w
 				break
 			}
 		}
 	}
 
-	isBrowserTarget := isBrowserWindow(targetWin) || (targetWin.ID == "" && hintIsBrowser)
-	whitelistDomains := toLowerSlice(cfg.Uploads.WhitelistDomains)
-	whitelistApps := toLowerSlice(cfg.Uploads.WhitelistApps)
+	isBrowserTarget := hintIsBrowser || isBrowserWindow(targetWin)
 
 	if isBrowserTarget {
 		sessionTabs := e.scanner.GetOpenSessionTabs(cfg)
 		var matchedTabs []SessionTab
 		if targetWin.ID != "" {
-			matchedTabs = matchWindowWithSessionTabs(targetWin, sessionTabs)
+			matchedTabs, _ = matchWindowWithSessionTabs(targetWin, sessionTabs)
 		} else {
 			for _, t := range sessionTabs {
 				if t.Active {

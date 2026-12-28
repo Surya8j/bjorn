@@ -39,7 +39,8 @@ type fileCacheEntry struct {
 	value any
 }
 
-var gaiaIDRegex = regexp.MustCompile(`1\d{20}`)
+var gaiaIDRegex = regexp.MustCompile(`(?:^|[^0-9])(1\d{20})(?:$|[^0-9])`)
+var emailExtractRegex = regexp.MustCompile(`[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}`)
 var uIndexRegex = regexp.MustCompile(`/(?:u|b)/(\d+)`)
 var authUserRegex = regexp.MustCompile(`(?i)(?:[?&]|%26|%3f)authuser(?:=|%3d)(\d+)`)
 var googleDocIDRegex = regexp.MustCompile(`/d/([a-zA-Z0-9_-]{15,})`)
@@ -150,6 +151,7 @@ func parseSnssTabs(data []byte) []SessionTab {
 	tabs := make(map[int32]map[int32]navEntry)
 	tabWin := make(map[int32]int32)
 	tabIdx := make(map[int32]int32)
+	tabSelNav := make(map[int32]int32)
 	winSel := make(map[int32]int32)
 	closedTabs := make(map[int32]bool)
 	tabAuthUser := make(map[int32]int)
@@ -174,6 +176,10 @@ func parseSnssTabs(data []byte) []SessionTab {
 			tid := int32(binary.LittleEndian.Uint32(payload[0:4]))
 			idx := int32(binary.LittleEndian.Uint32(payload[4:8]))
 			tabIdx[tid] = idx
+		case cmdID == 7 && len(payload) >= 8:
+			tid := int32(binary.LittleEndian.Uint32(payload[0:4]))
+			selNav := int32(binary.LittleEndian.Uint32(payload[4:8]))
+			tabSelNav[tid] = selNav
 		case cmdID == 8 && len(payload) >= 8:
 			wid := int32(binary.LittleEndian.Uint32(payload[0:4]))
 			idx := int32(binary.LittleEndian.Uint32(payload[4:8]))
@@ -229,6 +235,11 @@ func parseSnssTabs(data []byte) []SessionTab {
 				maxIdx = idx
 				best = val
 				first = false
+			}
+		}
+		if selNav, ok := tabSelNav[tabID]; ok {
+			if chosen, exists := navs[selNav]; exists {
+				best = chosen
 			}
 		}
 		wid, hasW := tabWin[tabID]
@@ -304,6 +315,18 @@ func parsePbFields(buf []byte) map[uint64][][]byte {
 			}
 			fields[fieldNum] = append(fields[fieldNum], buf[pos:pos+int(l)])
 			pos += int(l)
+		} else if wireType == 1 {
+			if pos+8 > len(buf) {
+				break
+			}
+			fields[fieldNum] = append(fields[fieldNum], buf[pos:pos+8])
+			pos += 8
+		} else if wireType == 5 {
+			if pos+4 > len(buf) {
+				break
+			}
+			fields[fieldNum] = append(fields[fieldNum], buf[pos:pos+4])
+			pos += 4
 		} else {
 			break
 		}
@@ -363,6 +386,8 @@ type SessionScanner struct {
 	lastProcDiscovery time.Time
 	cachedChProfs     []string
 	cachedFfRecFiles  []string
+	chromeRunning     bool
+	firefoxRunning    bool
 	gaiaToEmail       map[string]string
 	workGaias         map[string]bool
 }
@@ -396,6 +421,9 @@ func (s *SessionScanner) readCached(fpath string, parser func([]byte) any) any {
 	}
 	val := parser(data)
 	s.mu.Lock()
+	if len(s.fileCache) > 500 {
+		s.fileCache = make(map[string]fileCacheEntry)
+	}
 	s.fileCache[fpath] = fileCacheEntry{mtime: mtime, size: size, value: val}
 	s.mu.Unlock()
 	return val
@@ -439,7 +467,6 @@ func (s *SessionScanner) readChromiumProfileAccounts(profDir string, cfg Config)
 	pref := res.(chromePrefData)
 
 	workPats := toLowerSlice(cfg.Email.WorkPatterns)
-	personalPats := toLowerSlice(cfg.Email.PersonalPatterns)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -454,9 +481,7 @@ func (s *SessionScanner) readChromiumProfileAccounts(profDir string, cfg Config)
 			continue
 		}
 		s.gaiaToEmail[gaia] = email
-		isPersonal := containsAny(email, personalPats)
-		isWork := containsAny(email, workPats) || (hd != "" && containsAny(hd, workPats)) ||
-			(hd != "" && hd != "no_hosted_domain" && strings.Contains(hd, ".") && !isPersonal)
+		isWork := len(workPats) > 0 && (containsAny(email, workPats) || (hd != "" && containsAny(hd, workPats)))
 		if isWork {
 			s.workGaias[gaia] = true
 		}
@@ -466,7 +491,7 @@ func (s *SessionScanner) readChromiumProfileAccounts(profDir string, cfg Config)
 			if _, exists := s.gaiaToEmail[g.Gaia]; !exists {
 				s.gaiaToEmail[g.Gaia] = g.Email
 			}
-			if containsAny(g.Email, workPats) {
+			if len(workPats) > 0 && containsAny(g.Email, workPats) {
 				s.workGaias[g.Gaia] = true
 			}
 		}
@@ -474,36 +499,57 @@ func (s *SessionScanner) readChromiumProfileAccounts(profDir string, cfg Config)
 	return pref.gaiaCookie
 }
 
-func (s *SessionScanner) readFirefoxDriveGaiaIDs(profDir string) []string {
+type ffAccountData struct {
+	gaias  []string
+	emails []string
+}
+
+func (s *SessionScanner) readFirefoxDriveGaiaIDs(profDir string, cfg Config) ([]string, string) {
+	workPats := toLowerSlice(cfg.Email.WorkPatterns)
+	personalPats := toLowerSlice(cfg.Email.PersonalPatterns)
 	gaiaSet := make(map[string]bool)
+	emailSet := make(map[string]bool)
+
 	originDirs, _ := filepath.Glob(filepath.Join(profDir, "storage", "default", "https+++*.google.com"))
 	for _, originDir := range originDirs {
 		base := filepath.Base(originDir)
 		if base == "https+++www.google.com" || strings.Contains(base, "googletagmanager.com") {
 			continue
 		}
-		matches, _ := filepath.Glob(filepath.Join(originDir, "idb", "*.sqlite"))
 		lsFile := filepath.Join(originDir, "ls", "data.sqlite")
-		if _, err := os.Stat(lsFile); err == nil {
-			matches = append(matches, lsFile)
+		if _, err := os.Stat(lsFile); err != nil {
+			continue
 		}
-		for _, sqlitePath := range matches {
-			res := s.readCached(sqlitePath, func(raw []byte) any {
-				found := gaiaIDRegex.FindAll(raw, -1)
-				uniq := make(map[string]bool)
-				var list []string
-				for _, m := range found {
-					gs := string(m)
-					if !uniq[gs] {
-						uniq[gs] = true
-						list = append(list, gs)
+		res := s.readCached(lsFile, func(raw []byte) any {
+			var d ffAccountData
+			uniqG := make(map[string]bool)
+			for _, m := range gaiaIDRegex.FindAllSubmatch(raw, -1) {
+				if len(m) > 1 {
+					gs := string(m[1])
+					if !uniqG[gs] {
+						uniqG[gs] = true
+						d.gaias = append(d.gaias, gs)
 					}
 				}
-				return list
-			})
-			if res != nil {
-				for _, gid := range res.([]string) {
-					gaiaSet[gid] = true
+			}
+			uniqE := make(map[string]bool)
+			for _, em := range emailExtractRegex.FindAll(raw, -1) {
+				es := strings.ToLower(string(em))
+				if !uniqE[es] {
+					uniqE[es] = true
+					d.emails = append(d.emails, es)
+				}
+			}
+			return d
+		})
+		if res != nil {
+			d := res.(ffAccountData)
+			for _, gid := range d.gaias {
+				gaiaSet[gid] = true
+			}
+			for _, em := range d.emails {
+				if containsAny(em, workPats) || containsAny(em, personalPats) {
+					emailSet[em] = true
 				}
 			}
 		}
@@ -512,7 +558,17 @@ func (s *SessionScanner) readFirefoxDriveGaiaIDs(profDir string) []string {
 	for g := range gaiaSet {
 		out = append(out, g)
 	}
-	return out
+	resolvedEmail := ""
+	for em := range emailSet {
+		if containsAny(em, personalPats) {
+			resolvedEmail = em
+			break
+		}
+		if resolvedEmail == "" {
+			resolvedEmail = em
+		}
+	}
+	return out, resolvedEmail
 }
 
 func (s *SessionScanner) discoverBrowserLocations() ([]string, []string) {
@@ -589,6 +645,8 @@ func (s *SessionScanner) discoverBrowserLocations() ([]string, []string) {
 	}
 
 	// Dynamic /proc discovery: catches custom --user-data-dir, portable profiles, or non-standard paths
+	chRunning := false
+	ffRunning := false
 	if procEntries, err := os.ReadDir("/proc"); err == nil {
 		for _, ent := range procEntries {
 			if !ent.IsDir() || ent.Name()[0] < '0' || ent.Name()[0] > '9' {
@@ -599,11 +657,21 @@ func (s *SessionScanner) discoverBrowserLocations() ([]string, []string) {
 				continue
 			}
 			cmdLower := strings.ToLower(string(rawCmd))
-			isBrowser := strings.Contains(cmdLower, "chrome") || strings.Contains(cmdLower, "chromium") ||
+			if strings.Contains(cmdLower, "--headless") || strings.Contains(cmdLower, "chrome-headless-shell") {
+				continue
+			}
+			isCh := strings.Contains(cmdLower, "chrome") || strings.Contains(cmdLower, "chromium") ||
 				strings.Contains(cmdLower, "brave") || strings.Contains(cmdLower, "msedge") ||
-				strings.Contains(cmdLower, "vivaldi") || strings.Contains(cmdLower, "firefox") ||
-				strings.Contains(cmdLower, "librewolf") || strings.Contains(cmdLower, "zen")
-			if !isBrowser {
+				strings.Contains(cmdLower, "vivaldi")
+			isFf := strings.Contains(cmdLower, "firefox") || strings.Contains(cmdLower, "librewolf") ||
+				strings.Contains(cmdLower, "zen")
+			if isCh {
+				chRunning = true
+			}
+			if isFf {
+				ffRunning = true
+			}
+			if !isCh && !isFf {
 				continue
 			}
 
@@ -673,6 +741,8 @@ func (s *SessionScanner) discoverBrowserLocations() ([]string, []string) {
 	s.mu.Lock()
 	s.cachedChProfs = chProfs
 	s.cachedFfRecFiles = ffFiles
+	s.chromeRunning = chRunning
+	s.firefoxRunning = ffRunning
 	s.lastProcDiscovery = time.Now()
 	s.mu.Unlock()
 	return chProfs, ffFiles
@@ -686,14 +756,22 @@ func (s *SessionScanner) GetOpenSessionTabs(cfg Config) []SessionTab {
 		return tabs
 	}
 	s.lastScan = time.Now()
+	s.workGaias = make(map[string]bool)
 	s.mu.Unlock()
 
 	var tabs []SessionTab
 	chProfs, ffFiles := s.discoverBrowserLocations()
+	s.mu.Lock()
+	chActive := s.chromeRunning || (!s.chromeRunning && !s.firefoxRunning)
+	ffActive := s.firefoxRunning || (!s.chromeRunning && !s.firefoxRunning)
+	s.mu.Unlock()
 
 	// 1. Chrome / Chromium / Brave / Edge / Vivaldi
 	for _, profDir := range chProfs {
 		gaiaCookie := s.readChromiumProfileAccounts(profDir, cfg)
+		if !chActive {
+			continue
+		}
 		sFiles, _ := filepath.Glob(filepath.Join(profDir, "Sessions", "Session_*"))
 		if len(sFiles) == 0 {
 			continue
@@ -735,73 +813,79 @@ func (s *SessionScanner) GetOpenSessionTabs(cfg Config) []SessionTab {
 	}
 
 	// 2. Firefox / Zen / LibreWolf
-	for _, fpath := range ffFiles {
-		profDir := filepath.Dir(filepath.Dir(fpath))
-		driveGaias := s.readFirefoxDriveGaiaIDs(profDir)
-		res := s.readCached(fpath, func(raw []byte) any {
-			dec := decompressMozLz4(raw)
-			if len(dec) == 0 {
-				return []SessionTab(nil)
-			}
-			dec = bytes.TrimSpace(dec)
-			var doc struct {
-				Windows []struct {
-					Selected int `json:"selected"`
-					Tabs     []struct {
-						Index   int `json:"index"`
-						Entries []struct {
-							URL   string `json:"url"`
-							Title string `json:"title"`
-						} `json:"entries"`
-					} `json:"tabs"`
-				} `json:"windows"`
-			}
-			if err := json.Unmarshal(dec, &doc); err != nil {
-				return []SessionTab(nil)
-			}
-			var out []SessionTab
-			for _, win := range doc.Windows {
-				sel := win.Selected
-				if sel <= 0 {
-					sel = 1
+	if ffActive {
+		for _, fpath := range ffFiles {
+			profDir := filepath.Dir(filepath.Dir(fpath))
+			driveGaias, ffEmail := s.readFirefoxDriveGaiaIDs(profDir, cfg)
+			res := s.readCached(fpath, func(raw []byte) any {
+				dec := decompressMozLz4(raw)
+				if len(dec) == 0 {
+					return []SessionTab(nil)
 				}
-				for idx, tab := range win.Tabs {
-					if len(tab.Entries) == 0 {
-						continue
-					}
-					eIdx := tab.Index - 1
-					if tab.Index <= 0 {
-						eIdx = len(tab.Entries) - 1
-					}
-					if eIdx >= 0 && eIdx < len(tab.Entries) {
-						ent := tab.Entries[eIdx]
-						out = append(out, SessionTab{
-							Browser: "firefox",
-							URL:     ent.URL,
-							Title:   ent.Title,
-							Active:  (idx + 1) == sel,
-						})
-					}
+				dec = bytes.TrimSpace(dec)
+				var doc struct {
+					Windows []struct {
+						Selected int `json:"selected"`
+						Tabs     []struct {
+							Index   int `json:"index"`
+							Entries []struct {
+								URL   string `json:"url"`
+								Title string `json:"title"`
+							} `json:"entries"`
+						} `json:"tabs"`
+					} `json:"windows"`
 				}
-			}
-			return out
-		})
-		if res == nil {
-			continue
-		}
-		for _, t := range res.([]SessionTab) {
-			if isGoogleSuiteURL(t.URL) {
-				t.GaiaIDs = driveGaias
-				s.mu.Lock()
-				for _, gid := range driveGaias {
-					if email, ok := s.gaiaToEmail[gid]; ok && email != "" {
-						t.AccountEmail = email
-						break
+				if err := json.Unmarshal(dec, &doc); err != nil {
+					return []SessionTab(nil)
+				}
+				var out []SessionTab
+				for _, win := range doc.Windows {
+					sel := win.Selected
+					if sel <= 0 {
+						sel = 1
+					}
+					for idx, tab := range win.Tabs {
+						if len(tab.Entries) == 0 {
+							continue
+						}
+						eIdx := tab.Index - 1
+						if tab.Index <= 0 {
+							eIdx = len(tab.Entries) - 1
+						}
+						if eIdx >= 0 && eIdx < len(tab.Entries) {
+							ent := tab.Entries[eIdx]
+							out = append(out, SessionTab{
+								Browser: "firefox",
+								URL:     ent.URL,
+								Title:   ent.Title,
+								Active:  (idx + 1) == sel,
+							})
+						}
 					}
 				}
-				s.mu.Unlock()
+				return out
+			})
+			if res == nil {
+				continue
 			}
-			tabs = append(tabs, t)
+			for _, t := range res.([]SessionTab) {
+				if isGoogleSuiteURL(t.URL) {
+					t.GaiaIDs = driveGaias
+					if ffEmail != "" {
+						t.AccountEmail = ffEmail
+					} else {
+						s.mu.Lock()
+						for _, gid := range driveGaias {
+							if email, ok := s.gaiaToEmail[gid]; ok && email != "" {
+								t.AccountEmail = email
+								break
+							}
+						}
+						s.mu.Unlock()
+					}
+				}
+				tabs = append(tabs, t)
+			}
 		}
 	}
 

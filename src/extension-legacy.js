@@ -40,6 +40,8 @@ class BjornIndicator extends PanelMenu.Button {
         this._isWarning = false;
         this._inFlight = false;
         this._dndPending = false;
+        this._deferredWinCheck = false;
+        this._deferredClipCheck = false;
         this._dndCheckTimerId = null;
         this._dndDropDelayId = null;
 
@@ -137,8 +139,7 @@ class BjornIndicator extends PanelMenu.Button {
             if (mw.get_window_type && mw.get_window_type() !== Meta.WindowType.NORMAL && mw.get_window_type() !== Meta.WindowType.DIALOG) continue;
 
             const wmClass = (mw.get_wm_class() || '').toLowerCase();
-            const title = (mw.get_title() || '').toLowerCase();
-            if (SCREENSHOT_WM_CLASSES.some(s => wmClass.indexOf(s) !== -1 || title.indexOf(s) !== -1)) continue;
+            if (!this._isBrowserWindow(mw) && SCREENSHOT_WM_CLASSES.some(s => wmClass.indexOf(s) !== -1)) continue;
 
             const mon = mw.get_monitor ? mw.get_monitor() : 0;
             if (occludedMonitors.has(mon)) continue;
@@ -158,7 +159,7 @@ class BjornIndicator extends PanelMenu.Button {
                     const monitors = Main.layoutManager.monitors || [];
                     const mGeom = monitors[mon];
                     if (rect && mGeom && mGeom.width > 0 && mGeom.height > 0) {
-                        if (rect.width >= mGeom.width * 0.88 && rect.height >= mGeom.height * 0.88) {
+                        if (rect.width >= mGeom.width * 0.96 && rect.height >= mGeom.height * 0.92) {
                             isMax = true;
                         }
                     }
@@ -206,8 +207,10 @@ class BjornIndicator extends PanelMenu.Button {
         this._dndCheckTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
             ticks++;
             // Stop waiting if drag takes longer than 30 seconds
-            if (!this._dndPending || ticks > 200) {
+            if ((!this._dndPending && !this._deferredWinCheck && !this._deferredClipCheck) || ticks > 200) {
                 this._dndPending = false;
+                this._deferredWinCheck = false;
+                this._deferredClipCheck = false;
                 this._dndCheckTimerId = null;
                 return GLib.SOURCE_REMOVE;
             }
@@ -215,38 +218,61 @@ class BjornIndicator extends PanelMenu.Button {
             if (this._isPointerDragging()) {
                 return GLib.SOURCE_CONTINUE;
             }
-            // Mouse button was released: identify drop target window and notify agent after 120ms
+            const wasDnd = this._dndPending;
+            const wasWin = this._deferredWinCheck;
+            const wasClip = this._deferredClipCheck;
             this._dndPending = false;
+            this._deferredWinCheck = false;
+            this._deferredClipCheck = false;
             this._dndCheckTimerId = null;
-            try {
-                const [px, py] = global.get_pointer();
-                const targetMw = this._getWindowAtPointer(px, py);
-                const targetWmClass = targetMw ? (targetMw.get_wm_class() || '') : '';
-                if (targetWmClass) {
-                    if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
-                    this._dndDropDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-                        this._dndDropDelayId = null;
-                        this._sendToAgent({
-                            type: 'dnd_drop',
-                            source: 'drag_and_drop',
-                            tool: targetWmClass,
-                            windows: this._collectVisibleWindows(),
-                        }, resp => {
-                            if (resp && resp.warn) {
-                                this._showWarning();
-                            }
+
+            if (wasWin) {
+                this._sendWindows();
+            }
+            if (wasClip) {
+                try {
+                    const selection = global.display.get_selection();
+                    const mimeTypes = selection.get_mimetypes(Meta.SelectionType.SELECTION_CLIPBOARD) || [];
+                    if (mimeTypes.some(m => m.startsWith('image/'))) {
+                        this._sendScreenshot('clipboard_monitor', 'clipboard-image');
+                    }
+                } catch (_e) { }
+            }
+            if (wasDnd) {
+                try {
+                    const [px, py] = global.get_pointer();
+                    const targetMw = this._getWindowAtPointer(px, py);
+                    const targetWmClass = targetMw ? (targetMw.get_wm_class() || '') : '';
+                    if (targetWmClass) {
+                        if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
+                        this._dndDropDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
+                            this._dndDropDelayId = null;
+                            this._sendToAgent({
+                                type: 'dnd_drop',
+                                source: 'drag_and_drop',
+                                tool: targetWmClass,
+                                windows: this._collectVisibleWindows(),
+                            }, resp => {
+                                if (resp && resp.warn) {
+                                    this._showWarning();
+                                }
+                            });
+                            return GLib.SOURCE_REMOVE;
                         });
-                        return GLib.SOURCE_REMOVE;
-                    });
-                }
-            } catch (_e) { }
+                    }
+                } catch (_e) { }
+            }
             return GLib.SOURCE_REMOVE;
         });
     }
 
     _sendWindows() {
         // Never inspect windows or perform IPC while a mouse button is held (e.g. during drag-and-drop)
-        if (this._isPointerDragging()) return;
+        if (this._isPointerDragging()) {
+            this._deferredWinCheck = true;
+            this._scheduleDndReleaseCheck();
+            return;
+        }
 
         this._sendToAgent({
             type: 'windows',
@@ -293,10 +319,12 @@ class BjornIndicator extends PanelMenu.Button {
                 this._attachWindowSignals(mw);
                 const wmClass = (mw.get_wm_class() || '').toLowerCase();
                 const title = (mw.get_title() || '').toLowerCase();
-                for (let i = 0; i < SCREENSHOT_WM_CLASSES.length; i++) {
-                    if (wmClass.indexOf(SCREENSHOT_WM_CLASSES[i]) !== -1 || title.indexOf(SCREENSHOT_WM_CLASSES[i]) !== -1) {
-                        this._sendScreenshot('window_monitor', SCREENSHOT_WM_CLASSES[i]);
-                        break;
+                if (!this._isBrowserWindow(mw)) {
+                    for (let i = 0; i < SCREENSHOT_WM_CLASSES.length; i++) {
+                        if (wmClass.indexOf(SCREENSHOT_WM_CLASSES[i]) !== -1) {
+                            this._sendScreenshot('window_monitor', SCREENSHOT_WM_CLASSES[i]);
+                            break;
+                        }
                     }
                 }
                 if (title.indexOf('print') !== -1 || title.indexOf('save page') !== -1 || title.indexOf('save as') !== -1) {
@@ -339,7 +367,17 @@ class BjornIndicator extends PanelMenu.Button {
             this._portalWatchId = bus.signal_subscribe(
                 null, 'org.freedesktop.portal.Request', 'Response',
                 null, null, Gio.DBusSignalFlags.NONE,
-                () => this._sendScreenshot('xdg_portal', 'portal-screenshot')
+                (_conn, _sender, _path, _iface, _sig, params) => {
+                    try {
+                        if (!params) return;
+                        const [respCode, results] = params.deep_unpack ? params.deep_unpack() : params.recursiveUnpack();
+                        if (respCode !== 0 || !results || !results.uri) return;
+                        const uriVal = results.uri.deep_unpack ? results.uri.deep_unpack() : String(results.uri);
+                        if (typeof uriVal === 'string' && uriVal.indexOf('file://') === 0) {
+                            this._sendScreenshot('xdg_portal', 'portal-screenshot');
+                        }
+                    } catch (_e) { }
+                }
             );
             this._screencastWatchId = bus.signal_subscribe(
                 null, 'org.gnome.Shell.Screencast', null,
@@ -357,7 +395,11 @@ class BjornIndicator extends PanelMenu.Button {
                     return;
                 }
                 if (selType !== Meta.SelectionType.SELECTION_CLIPBOARD) return;
-                if (this._isPointerDragging()) return;
+                if (this._isPointerDragging()) {
+                    this._deferredClipCheck = true;
+                    this._scheduleDndReleaseCheck();
+                    return;
+                }
                 try {
                     const mimeTypes = selection.get_mimetypes(selType) || [];
                     if (mimeTypes.some(m => m.startsWith('image/'))) {

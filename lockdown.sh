@@ -46,8 +46,11 @@ cat > "$WATCHDOG_SCRIPT" << EOF
 if [ -d "$EXT_SYS" ] && [ -d "\$HOME/.local/share/gnome-shell/extensions/$EXT_UUID" ]; then
     rm -rf "\$HOME/.local/share/gnome-shell/extensions/$EXT_UUID" 2>/dev/null || true
 fi
+# Remove any user-level systemd unit masks or overrides
+rm -f "\$HOME/.config/systemd/user/bjorn-agent.service" "\$HOME/.config/systemd/user/bjorn-watchdog.service" "\$HOME/.config/systemd/user/bjorn-watchdog.timer" 2>/dev/null || true
 gnome-extensions enable $EXT_UUID 2>/dev/null || true
 if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload 2>/dev/null || true
     systemctl --user enable --now bjorn-agent.service 2>/dev/null || true
 fi
 if [ -x /usr/local/bin/bjorn-agent ]; then
@@ -76,7 +79,7 @@ EOF
 
 echo "==> XDG autostart entry created"
 
-# ── 4. systemd user timer — re-enable every 60s mid-session ─────────────────
+# ── 4. systemd user timer — re-enable every 5s mid-session ──────────────────
 # Catches mid-session disables without waiting for next login.
 
 mkdir -p /etc/systemd/user
@@ -157,7 +160,7 @@ echo ""
 echo "What's protected:"
 echo "  - Master kill-switch locked via dconf (users can still manage other extensions)"
 echo "  - Extension re-enabled at every login (XDG autostart)"
-echo "  - Extension re-enabled every 60s mid-session (systemd timer)"
+echo "  - Extension re-enabled every 5s mid-session (systemd timer)"
 echo "  - Extension files immutable (chattr +i)"
 echo ""
 echo "Users must log out and back in for changes to take effect."
