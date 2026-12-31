@@ -40,9 +40,12 @@ class BjornIndicator extends PanelMenu.Button {
         this._isWarning = false;
         this._inFlight = false;
         this._dndPending = false;
+        this._wasDragging = false;
+        this._dragStartX = 0;
+        this._dragStartY = 0;
         this._deferredWinCheck = false;
         this._deferredClipCheck = false;
-        this._dndCheckTimerId = null;
+        this._dragWatchId = null;
         this._dndDropDelayId = null;
 
         this._box = new St.BoxLayout({style_class: 'panel-status-menu-box'});
@@ -56,6 +59,7 @@ class BjornIndicator extends PanelMenu.Button {
 
         this._startWindowHooks();
         this._startScreenshotHooks();
+        this._startDragWatcher();
         this._pollId = GLib.timeout_add_seconds(GLib.PRIORITY_DEFAULT, 1, () => {
             this._sendWindows();
             return GLib.SOURCE_CONTINUE;
@@ -201,68 +205,75 @@ class BjornIndicator extends PanelMenu.Button {
         return global.display.get_focus_window ? global.display.get_focus_window() : null;
     }
 
-    _scheduleDndReleaseCheck() {
-        if (this._dndCheckTimerId) return;
-        let ticks = 0;
-        this._dndCheckTimerId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
-            ticks++;
-            // Stop waiting if drag takes longer than 30 seconds
-            if ((!this._dndPending && !this._deferredWinCheck && !this._deferredClipCheck) || ticks > 200) {
+    _startDragWatcher() {
+        if (this._dragWatchId) return;
+        this._dragWatchId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+            const dragging = this._isPointerDragging();
+            if (dragging && !this._wasDragging) {
+                this._wasDragging = true;
+                try {
+                    const [sx, sy] = global.get_pointer();
+                    this._dragStartX = sx;
+                    this._dragStartY = sy;
+                } catch (_e) {
+                    this._dragStartX = 0;
+                    this._dragStartY = 0;
+                }
+                this._sendToAgent({type: 'dnd_start'});
+                return GLib.SOURCE_CONTINUE;
+            }
+            if (!dragging && (this._wasDragging || this._dndPending || this._deferredWinCheck || this._deferredClipCheck)) {
+                const hadDrag = this._wasDragging || this._dndPending;
+                const wasWin = this._deferredWinCheck;
+                const wasClip = this._deferredClipCheck;
+                this._wasDragging = false;
                 this._dndPending = false;
                 this._deferredWinCheck = false;
                 this._deferredClipCheck = false;
-                this._dndCheckTimerId = null;
-                return GLib.SOURCE_REMOVE;
-            }
-            // Do nothing while mouse button is still held down
-            if (this._isPointerDragging()) {
-                return GLib.SOURCE_CONTINUE;
-            }
-            const wasDnd = this._dndPending;
-            const wasWin = this._deferredWinCheck;
-            const wasClip = this._deferredClipCheck;
-            this._dndPending = false;
-            this._deferredWinCheck = false;
-            this._deferredClipCheck = false;
-            this._dndCheckTimerId = null;
 
-            if (wasWin) {
-                this._sendWindows();
+                if (wasWin) {
+                    this._sendWindows();
+                }
+                if (wasClip) {
+                    try {
+                        const selection = global.display.get_selection();
+                        const mimeTypes = selection.get_mimetypes(Meta.SelectionType.SELECTION_CLIPBOARD) || [];
+                        if (mimeTypes.some(m => m.startsWith('image/'))) {
+                            this._sendScreenshot('clipboard_monitor', 'clipboard-image');
+                        }
+                    } catch (_e) { }
+                }
+                if (hadDrag) {
+                    try {
+                        const [ex, ey] = global.get_pointer();
+                        const dx = ex - this._dragStartX;
+                        const dy = ey - this._dragStartY;
+                        const moved = Math.sqrt(dx * dx + dy * dy);
+                        if (moved >= 30) {
+                            const targetMw = this._getWindowAtPointer(ex, ey);
+                            const targetWmClass = targetMw ? (targetMw.get_wm_class() || '') : '';
+                            if (targetWmClass) {
+                                if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
+                                this._dndDropDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 150, () => {
+                                    this._dndDropDelayId = null;
+                                    this._sendToAgent({
+                                        type: 'dnd_drop',
+                                        source: 'drag_and_drop',
+                                        tool: targetWmClass,
+                                        windows: this._collectVisibleWindows(),
+                                    }, resp => {
+                                        if (resp && resp.warn) {
+                                            this._showWarning();
+                                        }
+                                    });
+                                    return GLib.SOURCE_REMOVE;
+                                });
+                            }
+                        }
+                    } catch (_e) { }
+                }
             }
-            if (wasClip) {
-                try {
-                    const selection = global.display.get_selection();
-                    const mimeTypes = selection.get_mimetypes(Meta.SelectionType.SELECTION_CLIPBOARD) || [];
-                    if (mimeTypes.some(m => m.startsWith('image/'))) {
-                        this._sendScreenshot('clipboard_monitor', 'clipboard-image');
-                    }
-                } catch (_e) { }
-            }
-            if (wasDnd) {
-                try {
-                    const [px, py] = global.get_pointer();
-                    const targetMw = this._getWindowAtPointer(px, py);
-                    const targetWmClass = targetMw ? (targetMw.get_wm_class() || '') : '';
-                    if (targetWmClass) {
-                        if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
-                        this._dndDropDelayId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 120, () => {
-                            this._dndDropDelayId = null;
-                            this._sendToAgent({
-                                type: 'dnd_drop',
-                                source: 'drag_and_drop',
-                                tool: targetWmClass,
-                                windows: this._collectVisibleWindows(),
-                            }, resp => {
-                                if (resp && resp.warn) {
-                                    this._showWarning();
-                                }
-                            });
-                            return GLib.SOURCE_REMOVE;
-                        });
-                    }
-                } catch (_e) { }
-            }
-            return GLib.SOURCE_REMOVE;
+            return GLib.SOURCE_CONTINUE;
         });
     }
 
@@ -270,7 +281,6 @@ class BjornIndicator extends PanelMenu.Button {
         // Never inspect windows or perform IPC while a mouse button is held (e.g. during drag-and-drop)
         if (this._isPointerDragging()) {
             this._deferredWinCheck = true;
-            this._scheduleDndReleaseCheck();
             return;
         }
 
@@ -391,13 +401,12 @@ class BjornIndicator extends PanelMenu.Button {
             this._selectionSignalId = selection.connect('owner-changed', (_sel, selType, _src) => {
                 if (Meta.SelectionType && selType === Meta.SelectionType.SELECTION_DND) {
                     this._dndPending = true;
-                    this._scheduleDndReleaseCheck();
+                    this._sendToAgent({type: 'dnd_start'});
                     return;
                 }
                 if (selType !== Meta.SelectionType.SELECTION_CLIPBOARD) return;
                 if (this._isPointerDragging()) {
                     this._deferredClipCheck = true;
-                    this._scheduleDndReleaseCheck();
                     return;
                 }
                 try {
@@ -501,7 +510,7 @@ class BjornIndicator extends PanelMenu.Button {
 
     destroy() {
         if (this._pollId) GLib.source_remove(this._pollId);
-        if (this._dndCheckTimerId) GLib.source_remove(this._dndCheckTimerId);
+        if (this._dragWatchId) GLib.source_remove(this._dragWatchId);
         if (this._dndDropDelayId) GLib.source_remove(this._dndDropDelayId);
         if (this._dismissTimeoutId) GLib.source_remove(this._dismissTimeoutId);
         if (this._windowSignalId) global.display.disconnect(this._windowSignalId);

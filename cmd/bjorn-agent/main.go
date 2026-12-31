@@ -383,15 +383,12 @@ func main() {
 					case "upload":
 						warn := engine.OnFileUploadDetected(req.Source, req.FilePath, req.Tool, req.Windows)
 						resp = map[string]bool{"warn": warn}
+					case "dnd_start":
+						sysMon.OnDndStart()
+						resp = map[string]bool{"ok": true}
 					case "dnd_drop":
 						warn := false
-						var files []string
-						if req.FilePath != "" {
-							files = parseURIListToFiles(req.FilePath)
-						}
-						if len(files) == 0 {
-							files = readDroppedFileURIs()
-						}
+						files := sysMon.ConsumeDndFiles(req.FilePath)
 						for _, fp := range files {
 							if engine.OnFileUploadDetected("drag_and_drop", fp, req.Tool, req.Windows) {
 								warn = true

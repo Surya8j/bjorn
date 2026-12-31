@@ -378,6 +378,7 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 	patterns := toLowerSlice(cfg.BlockedSites.Patterns)
 	ignorePatterns := toLowerSlice(cfg.BlockedSites.IgnorePatterns)
 	personalPatterns := toLowerSlice(cfg.Email.PersonalPatterns)
+	workPatterns := toLowerSlice(cfg.Email.WorkPatterns)
 	if len(patterns) == 0 && (!cfg.Email.Enabled || len(personalPatterns) == 0) {
 		return false
 	}
@@ -391,6 +392,13 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 		matchedTabs, titleMatched := matchWindowWithSessionTabs(win, sessionTabs)
 		if isTitleIgnored(title, matchedTabs, titleMatched, ignorePatterns) {
 			continue
+		}
+		isWorkContext := len(workPatterns) > 0 && containsAny(title, workPatterns)
+		for _, t := range matchedTabs {
+			if len(workPatterns) > 0 && containsAny(strings.ToLower(t.AccountEmail), workPatterns) {
+				isWorkContext = true
+				break
+			}
 		}
 
 		matchedPattern := ""
@@ -467,7 +475,7 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 				}
 			}
 		}
-		if matchedPattern == "" && cfg.Email.Enabled {
+		if matchedPattern == "" && cfg.Email.Enabled && !isWorkContext {
 			for _, pat := range personalPatterns {
 				if strings.Contains(title, pat) {
 					matchedPattern = pat
@@ -517,6 +525,7 @@ func (e *Engine) checkBlockedSites(cfg Config, windows []WindowInfo, sessionTabs
 
 func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTabs []SessionTab) bool {
 	personalPatterns := toLowerSlice(cfg.Email.PersonalPatterns)
+	workPatterns := toLowerSlice(cfg.Email.WorkPatterns)
 	ignorePatterns := toLowerSlice(cfg.Email.IgnorePatterns)
 	if len(personalPatterns) == 0 {
 		return false
@@ -531,6 +540,13 @@ func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTab
 		matchedTabs, titleMatched := matchWindowWithSessionTabs(win, sessionTabs)
 		if isTitleIgnored(title, matchedTabs, titleMatched, ignorePatterns) {
 			continue
+		}
+		isWorkContext := len(workPatterns) > 0 && containsAny(title, workPatterns)
+		for _, t := range matchedTabs {
+			if len(workPatterns) > 0 && containsAny(strings.ToLower(t.AccountEmail), workPatterns) {
+				isWorkContext = true
+				break
+			}
 		}
 
 		detectedPattern := ""
@@ -581,8 +597,8 @@ func (e *Engine) checkPersonalEmail(cfg Config, windows []WindowInfo, sessionTab
 			}
 		}
 
-		// 2. Fallback: window title when URL doesn't contain the address (e.g. Incognito or webmail subject)
-		if detectedPattern == "" {
+		// 2. Fallback: window title when URL doesn't contain the address (only if not in a verified work mailbox)
+		if detectedPattern == "" && !isWorkContext {
 			for _, pat := range personalPatterns {
 				if strings.Contains(title, pat) {
 					detectedPattern = pat

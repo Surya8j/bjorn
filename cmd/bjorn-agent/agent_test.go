@@ -53,6 +53,16 @@ func TestEvaluateWindowsBlockingAndAllowing(t *testing.T) {
 	if res2.Block {
 		t.Fatal("expected whitelisted work window not to be blocked")
 	}
+
+	// Official work mail whose subject line mentions an external @gmail.com sender must NOT flag or block
+	cfgMgr.cfg.Email.PersonalPatterns = []string{"@gmail.com"}
+	cfgMgr.cfg.Email.WorkPatterns = []string{"@example-corp.com", "example-corp.com"}
+	res3 := engine.EvaluateWindows([]WindowInfo{
+		{ID: "3", WMClass: "Google-chrome", Title: "Alert: Gmail potential employee spoofing from User <external@gmail.com> - staff@example-corp.com - Example Mail - Google Chrome"},
+	})
+	if res3.Block || res3.Warn {
+		t.Fatalf("expected official work email with @gmail.com in subject not to flag, got Block=%v Warn=%v", res3.Block, res3.Warn)
+	}
 }
 
 func TestExtractGoogleAuthUserPrecedence(t *testing.T) {

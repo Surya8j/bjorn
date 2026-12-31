@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"net/url"
 	"os"
@@ -9,7 +10,10 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
+	"unsafe"
 )
 
 var ScreenshotTools = []string{
@@ -33,17 +37,22 @@ var (
 )
 
 type SystemMonitor struct {
-	engine         *Engine
-	homeDir        string
-	xbelPath       string
-	lastXbelMtime  int64
-	lastXbelSize   int64
-	knownXbelKeys  map[string]bool
-	knownUploadFds map[string]bool
-	knownPrintPids map[int]bool
-	knownToolPids  map[int]bool
-	knownFiles     map[string]int64
-	watchDirs      []string
+	engine          *Engine
+	homeDir         string
+	xbelPath        string
+	lastXbelMtime   int64
+	lastXbelSize    int64
+	knownXbelKeys   map[string]bool
+	knownUploadFds  map[string]bool
+	knownPrintPids  map[int]bool
+	knownToolPids   map[int]bool
+	knownFiles      map[string]int64
+	watchDirs       []string
+	dndMu           sync.Mutex
+	cachedDndFiles  []string
+	cachedDndTime   time.Time
+	lastInotifyFile string
+	lastInotifyTime time.Time
 }
 
 func NewSystemMonitor(engine *Engine) *SystemMonitor {
@@ -106,7 +115,126 @@ func NewSystemMonitor(engine *Engine) *SystemMonitor {
 	sm.seedFiles()
 	sm.scanProc(nil, true)
 	sm.scanXbelUploads(nil, true)
+	go sm.runInotifyUploadWatcher()
 	return sm
+}
+
+func (sm *SystemMonitor) runInotifyUploadWatcher() {
+	fd, err := syscall.InotifyInit1(syscall.IN_CLOEXEC | syscall.IN_NONBLOCK)
+	if err != nil || fd < 0 {
+		return
+	}
+	defer syscall.Close(fd)
+
+	wdToDir := make(map[int32]string)
+	addWatchDir := func(d string) {
+		st, err := os.Stat(d)
+		if err != nil || !st.IsDir() {
+			return
+		}
+		wd, err := syscall.InotifyAddWatch(fd, d, syscall.IN_OPEN|syscall.IN_ACCESS)
+		if err == nil && wd >= 0 {
+			wdToDir[int32(wd)] = d
+		}
+		// Also watch 1 level of subdirectories
+		if ents, err := os.ReadDir(d); err == nil {
+			for _, e := range ents {
+				if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
+					sub := filepath.Join(d, e.Name())
+					if swd, err := syscall.InotifyAddWatch(fd, sub, syscall.IN_OPEN|syscall.IN_ACCESS); err == nil && swd >= 0 {
+						wdToDir[int32(swd)] = sub
+					}
+				}
+			}
+		}
+	}
+
+	for _, base := range []string{"Downloads", "Documents", "Desktop", "Pictures", "Videos"} {
+		addWatchDir(filepath.Join(sm.homeDir, base))
+	}
+
+	buf := make([]byte, 16*1024)
+	for {
+		n, err := syscall.Read(fd, buf)
+		if err != nil || n < syscall.SizeofInotifyEvent {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		offset := 0
+		for offset+syscall.SizeofInotifyEvent <= n {
+			ev := (*syscall.InotifyEvent)(unsafe.Pointer(&buf[offset]))
+			nameLen := int(ev.Len)
+			nameStart := offset + syscall.SizeofInotifyEvent
+			offset = nameStart + nameLen
+			if nameLen <= 0 || offset > n {
+				continue
+			}
+			if ev.Mask&syscall.IN_ISDIR != 0 {
+				continue
+			}
+			nameBytes := bytes.TrimRight(buf[nameStart:nameStart+nameLen], "\x00")
+			if len(nameBytes) == 0 || nameBytes[0] == '.' {
+				continue
+			}
+			dir, ok := wdToDir[ev.Wd]
+			if !ok {
+				continue
+			}
+			fullPath := filepath.Join(dir, string(nameBytes))
+			if sm.isUserUploadableFile(fullPath) {
+				sm.dndMu.Lock()
+				sm.lastInotifyFile = fullPath
+				sm.lastInotifyTime = time.Now()
+				sm.dndMu.Unlock()
+			}
+		}
+	}
+}
+
+func (sm *SystemMonitor) OnDndStart() {
+	sm.dndMu.Lock()
+	sm.lastInotifyFile = ""
+	sm.dndMu.Unlock()
+	go func() {
+		// Poll briefly while the drag is active and XdndSelection is owned by the source app
+		for attempt := 0; attempt < 6; attempt++ {
+			files := readDroppedFileURIs()
+			if len(files) > 0 {
+				sm.dndMu.Lock()
+				sm.cachedDndFiles = files
+				sm.cachedDndTime = time.Now()
+				sm.dndMu.Unlock()
+				return
+			}
+			time.Sleep(80 * time.Millisecond)
+		}
+	}()
+}
+
+func (sm *SystemMonitor) ConsumeDndFiles(explicitURIList string) []string {
+	if explicitURIList != "" {
+		if files := parseURIListToFiles(explicitURIList); len(files) > 0 {
+			return files
+		}
+	}
+	sm.dndMu.Lock()
+	if len(sm.cachedDndFiles) > 0 && time.Since(sm.cachedDndTime) < 30*time.Second {
+		out := sm.cachedDndFiles
+		sm.cachedDndFiles = nil
+		sm.dndMu.Unlock()
+		return out
+	}
+	inotifyFile := sm.lastInotifyFile
+	inotifyTime := sm.lastInotifyTime
+	sm.dndMu.Unlock()
+
+	if files := readDroppedFileURIs(); len(files) > 0 {
+		return files
+	}
+	if inotifyFile != "" && time.Since(inotifyTime) < 4*time.Second {
+		return []string{inotifyFile}
+	}
+	return nil
 }
 
 func (sm *SystemMonitor) seedFiles() {
@@ -296,8 +424,28 @@ func readDroppedFileURIs() []string {
 	}
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 800*time.Millisecond)
 	defer cancel2()
-	pyCmd := `import tkinter as tk
+	pyCmd := `import sys
 try:
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import Gtk, Gdk
+    for sel_name in ("XdndSelection", "CLIPBOARD", "PRIMARY"):
+        cb = Gtk.Clipboard.get(Gdk.Atom.intern(sel_name, False))
+        if not cb:
+            continue
+        for target_name in ("text/uri-list", "x-special/gnome-copied-files"):
+            sd = cb.wait_for_contents(Gdk.Atom.intern(target_name, False))
+            if sd:
+                raw = sd.get_data()
+                if raw:
+                    txt = raw.decode("utf-8", "ignore")
+                    if "file://" in txt:
+                        print(txt)
+                        sys.exit(0)
+except Exception:
+    pass
+try:
+    import tkinter as tk
     r = tk.Tk()
     r.withdraw()
     print(r.tk.call("selection", "get", "-selection", "XdndSelection", "-type", "text/uri-list"))
